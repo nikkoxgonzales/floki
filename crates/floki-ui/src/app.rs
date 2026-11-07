@@ -301,6 +301,13 @@ pub struct FlokiApp {
     status_error: Option<String>,
 
     visible: bool,
+    /// Tray start (`--minimized`): hide the window again on the first
+    /// frame. eframe 0.36 ignores `with_visible(false)` on the root window
+    /// and shows it after the first paint (`EpiIntegration::post_rendering`).
+    hide_at_start: bool,
+    /// The window `tray::cloak_own_window` cloaked for a tray start, so the
+    /// forced first-frame show stays off screen. Uncloaked on first show.
+    start_cloak: Option<isize>,
     focus_search: bool,
     /// `show_window` arms this; the next `logic()` frame sends `Focus`
     /// (sending it in the same batch as `Visible(true)` is a no-op while
@@ -448,6 +455,14 @@ impl FlokiApp {
             last_status_poll: Instant::now(),
             status_error: None,
             visible,
+            hide_at_start: !visible,
+            // `new` runs in eframe's creation callback: the window exists,
+            // hidden, and its first paint has not happened yet.
+            start_cloak: if visible {
+                None
+            } else {
+                tray::cloak_own_window()
+            },
             focus_search: true,
             focus_pending: false,
             was_focused: false,
@@ -537,6 +552,9 @@ impl FlokiApp {
         // `Focus` while invisible is a no-op (egui `ViewportCommand::Focus`
         // docs), so only unhide here and let the next `logic()` frame send
         // `Focus` via `focus_pending`.
+        if let Some(hwnd) = self.start_cloak.take() {
+            tray::uncloak(hwnd);
+        }
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         self.visible = true;
@@ -2447,6 +2465,12 @@ impl eframe::App for FlokiApp {
     /// hotkey, debounce, and polling keep working from the tray.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(100));
+
+        // eframe applies this frame's commands after its forced first-frame
+        // show, so the window is hidden again before the event loop pumps.
+        if std::mem::take(&mut self.hide_at_start) && !self.visible {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
 
         // X hides to tray; only an explicit Quit/Exit sets `quit_requested`
         // and is allowed to close. eframe 0.36 has no `on_close_event`;

@@ -23,6 +23,69 @@ pub struct TrayHandles {
     quit_id: tray_icon::menu::MenuId,
 }
 
+/// DWM-cloak this thread's `Floki` window for a tray start. eframe 0.36
+/// shows the root window after its first paint whatever `with_visible`
+/// says; a cloaked window is not drawn and gets no taskbar button, so that
+/// show never reaches the screen. Returns the window for [`uncloak`].
+#[cfg(windows)]
+pub fn cloak_own_window() -> Option<isize> {
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowTextW};
+
+    unsafe extern "system" fn find(hwnd: HWND, out: LPARAM) -> BOOL {
+        let mut buf = [0u16; 8];
+        // SAFETY: buffer length passed matches the buffer.
+        let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == "Floki" {
+            // SAFETY: `out` is the `&mut HWND` passed to EnumThreadWindows below.
+            unsafe { *(out as *mut HWND) = hwnd };
+            return 0;
+        }
+        1
+    }
+
+    let mut hwnd: HWND = std::ptr::null_mut();
+    // SAFETY: `find` writes only through the pointer to `hwnd`, which
+    // outlives the synchronous enumeration.
+    unsafe {
+        EnumThreadWindows(GetCurrentThreadId(), Some(find), (&raw mut hwnd) as LPARAM);
+    }
+    let hwnd = hwnd as isize;
+    (hwnd != 0 && set_cloak(hwnd, true)).then_some(hwnd)
+}
+
+/// Undo [`cloak_own_window`] before the window is first shown.
+#[cfg(windows)]
+pub fn uncloak(hwnd: isize) {
+    set_cloak(hwnd, false);
+}
+
+#[cfg(windows)]
+fn set_cloak(hwnd: isize, on: bool) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+    let value = i32::from(on);
+    // SAFETY: DWMWA_CLOAK takes a 4-byte BOOL; `value` lives across the call.
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd as windows_sys::Win32::Foundation::HWND,
+            DWMWA_CLOAK as u32,
+            (&raw const value).cast(),
+            4,
+        )
+    };
+    hr >= 0
+}
+
+#[cfg(not(windows))]
+pub fn cloak_own_window() -> Option<isize> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn uncloak(_hwnd: isize) {}
+
 /// The 32x32 tray icon (same artwork as the window and the exe).
 #[must_use]
 pub fn make_icon_rgba() -> (Vec<u8>, u32, u32) {
