@@ -12,7 +12,7 @@
 
 Floki reads the NTFS Master File Table directly, stays live from the USN change journal, and stores every file name on every drive in **64 bytes per entry**—so results appear while you are still typing, without eating gigabytes of RAM or thrashing your disks.
 
-Built in the spirit of [voidtools Everything](https://www.voidtools.com/) (with compatible query syntax) and a strict budget for memory, CPU, and clean kernel I/O. Floki is an independent project by [Nikko Gonzales](https://github.com/nikkoxgonzales), not affiliated with voidtools.
+Built in the spirit of [voidtools Everything](https://www.voidtools.com/) (with compatible query syntax) and a strict budget for memory, CPU, and clean kernel I/O. Floki is an independent, open-source project and is not affiliated with voidtools.
 
 <p align="center">
   <img src="docs/assets/screenshot-dark.png" alt="Floki Dark theme search results" width="100%" />
@@ -76,7 +76,7 @@ Grab `floki-<version>-windows-x64.zip` from [Releases](https://github.com/nikkox
 > **Note:** Release binaries are built by GitHub Actions and are not code-signed yet, so Windows SmartScreen may prompt on first run (*More info* → *Run anyway*). You can verify any release archive against `SHA256SUMS.txt` or GitHub provenance:
 >
 > ```sh
-> gh attestation verify floki-v0.1.4-windows-x64.zip --repo nikkoxgonzales/floki
+> gh attestation verify floki-v0.1.5-windows-x64.zip --repo nikkoxgonzales/floki
 > ```
 
 ## Build from source

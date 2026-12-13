@@ -250,6 +250,12 @@ impl PathVerdictCache {
         }
         self.slots.push((key, bits));
     }
+
+    /// Drop all cached verdict sets so stale bitsets free immediately.
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+        self.slots.shrink_to_fit();
+    }
 }
 
 /// The file-name index: entries + name arena + lookup maps.
@@ -909,10 +915,23 @@ impl Index {
 
     /// Rebuild `frn_index` in one sort; clears `frn_dirty` and collapses any
     /// runs into a single run covering everything.
+    /// Release excess capacity across all index arrays to minimize steady-state RSS.
+    pub fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+        self.entry_vol.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self.by_name.shrink_to_fit();
+        self.frn_index.shrink_to_fit();
+        self.frn_runs.shrink_to_fit();
+        self.arena_blocks.shrink_to_fit();
+        self.pending.shrink_to_fit();
+    }
+
     pub fn finalize(&mut self) {
         self.frn_index = self.sorted_frn_index();
         self.note_single_frn_run();
         self.frn_dirty.store(false, Ordering::Relaxed);
+        self.shrink_to_fit();
         self.bump_mutation();
     }
 
@@ -1233,6 +1252,7 @@ impl Index {
         self.pending.clear();
         self.by_name_dirty.store(false, Ordering::Relaxed);
         self.frn_dirty.store(false, Ordering::Relaxed);
+        self.shrink_to_fit();
         true
     }
 
@@ -1487,6 +1507,10 @@ impl Index {
         self.note_single_frn_run();
         self.by_name_dirty.store(false, Ordering::Relaxed);
         self.frn_dirty.store(false, Ordering::Relaxed);
+        if let Ok(mut cache) = self.path_verdicts.lock() {
+            cache.clear();
+        }
+        self.shrink_to_fit();
         self.bump_mutation();
         self.epoch += 1;
     }

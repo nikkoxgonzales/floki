@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use floki_proto::{HitRow, IndexState, Request, Response, Sort};
@@ -171,14 +172,36 @@ pub struct Worker {
     handle: Option<JoinHandle<()>>,
 }
 
+struct EventSink {
+    tx: Sender<FromWorker>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl EventSink {
+    fn send(&self, event: FromWorker) -> Result<(), mpsc::SendError<FromWorker>> {
+        let r = self.tx.send(event);
+        if r.is_ok() {
+            (self.wake)();
+        }
+        r
+    }
+}
+
 impl Worker {
+    #[cfg(test)]
     #[must_use]
     pub fn spawn() -> Self {
+        Self::spawn_with_wake(Arc::new(|| {}))
+    }
+
+    #[must_use]
+    pub fn spawn_with_wake(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ToWorker>();
         let (evt_tx, evt_rx) = mpsc::channel::<FromWorker>();
+        let sink = EventSink { tx: evt_tx, wake };
         let handle = thread::Builder::new()
             .name("floki-pipe".to_owned())
-            .spawn(move || worker_main(cmd_rx, evt_tx))
+            .spawn(move || worker_main(cmd_rx, sink))
             .expect("pipe worker thread must spawn");
         Self {
             tx: cmd_tx,
@@ -226,13 +249,13 @@ impl Drop for Worker {
 }
 
 #[cfg(windows)]
-fn worker_main(cmds: Receiver<ToWorker>, events: Sender<FromWorker>) {
+fn worker_main(cmds: Receiver<ToWorker>, events: EventSink) {
     use floki_proto::Client;
 
     let mut client: Option<Client> = None;
     let mut up = false;
 
-    let set_down = |up: &mut bool, events: &Sender<FromWorker>| {
+    let set_down = |up: &mut bool, events: &EventSink| {
         if *up {
             *up = false;
             let _ = events.send(FromWorker::ServiceDown);
@@ -574,7 +597,7 @@ fn worker_main(cmds: Receiver<ToWorker>, events: Sender<FromWorker>) {
 #[cfg(windows)]
 fn call(
     slot: &mut Option<floki_proto::Client>,
-    events: &Sender<FromWorker>,
+    events: &EventSink,
     req: &Request,
 ) -> Result<Response, String> {
     if slot.is_none() {

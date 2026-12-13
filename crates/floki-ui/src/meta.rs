@@ -39,14 +39,14 @@ pub struct MetaWorker {
 
 impl MetaWorker {
     #[must_use]
-    pub fn spawn() -> Self {
+    pub fn spawn_with_wake(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<MetaRequest>();
         let (rep_tx, rep_rx) = mpsc::channel::<MetaReply>();
         let current = Arc::new(AtomicU64::new(0));
         let seen = Arc::clone(&current);
         std::thread::Builder::new()
             .name("floki-meta".to_owned())
-            .spawn(move || run(&req_rx, &rep_tx, &seen, floki_ntfs::file_meta))
+            .spawn(move || run_with_wake(&req_rx, &rep_tx, &seen, floki_ntfs::file_meta, &*wake))
             .expect("meta thread must spawn");
         Self {
             tx: req_tx,
@@ -67,14 +67,26 @@ impl MetaWorker {
 
 /// Worker loop: take everything queued, keep the current search's requests,
 /// answer newest first. Ends when the UI side hangs up.
+#[cfg(test)]
 fn run(
     rx: &Receiver<MetaRequest>,
     tx: &Sender<MetaReply>,
     current: &AtomicU64,
     stat: impl Fn(&str) -> Option<FileMeta>,
 ) {
+    run_with_wake(rx, tx, current, stat, &|| {});
+}
+
+fn run_with_wake(
+    rx: &Receiver<MetaRequest>,
+    tx: &Sender<MetaReply>,
+    current: &AtomicU64,
+    stat: impl Fn(&str) -> Option<FileMeta>,
+    wake: &dyn Fn(),
+) {
     while let Ok(first) = rx.recv() {
         let mut batch: Vec<MetaRequest> = std::iter::once(first).chain(rx.try_iter()).collect();
+        let mut sent_since_wake = 0usize;
         while let Some(req) = batch.pop() {
             if req.seq != current.load(Ordering::Relaxed) {
                 continue;
@@ -89,8 +101,16 @@ fn run(
             if tx.send(reply).is_err() {
                 return;
             }
+            sent_since_wake += 1;
             // Newer requests (the user kept scrolling) jump the queue.
             batch.extend(rx.try_iter());
+            if batch.is_empty() || sent_since_wake >= 8 {
+                wake();
+                sent_since_wake = 0;
+            }
+        }
+        if sent_since_wake > 0 {
+            wake();
         }
     }
 }

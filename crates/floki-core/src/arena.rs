@@ -73,6 +73,11 @@ impl NameArena {
         self.bytes.reserve(additional);
     }
 
+    /// Release excess buffer capacity after bulk scans or compaction.
+    pub fn shrink_to_fit(&mut self) {
+        self.bytes.shrink_to_fit();
+    }
+
     /// Byte length of the arena.
     #[must_use]
     pub fn len(&self) -> usize {

@@ -193,10 +193,79 @@ fn compose_query(raw: &str, filter: QuickFilter, match_case: bool, use_regex: bo
 /// Cached content for the optional inline preview pane (`Alt+P`).
 #[derive(Debug, Clone)]
 enum PreviewBody {
+    Loading,
     Text { content: String, truncated: bool },
     Directory { entries: Vec<(String, bool)>, total: usize },
     Binary { hex_preview: String, byte_len: u64 },
     Unavailable(String),
+}
+
+struct PreviewReq {
+    seq: u64,
+    path: String,
+    is_dir: bool,
+}
+
+struct PreviewReply {
+    seq: u64,
+    path: String,
+    body: PreviewBody,
+    perm_chip: &'static str,
+}
+
+struct PreviewWorker {
+    tx: mpsc::Sender<PreviewReq>,
+    rx: mpsc::Receiver<PreviewReply>,
+    latest: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl PreviewWorker {
+    fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<PreviewReq>();
+        let (rep_tx, rep_rx) = mpsc::channel::<PreviewReply>();
+        let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = Arc::clone(&latest);
+        std::thread::Builder::new()
+            .name("floki-preview".to_owned())
+            .spawn(move || {
+                while let Ok(first) = req_rx.recv() {
+                    let mut req = first;
+                    while let Ok(newer) = req_rx.try_recv() {
+                        req = newer;
+                    }
+                    if req.seq != seen.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let body = load_preview(&req.path, req.is_dir);
+                    let perm_chip = std::fs::metadata(&req.path)
+                        .map(|m| if m.permissions().readonly() { "Read-Only" } else { "Read/Write" })
+                        .unwrap_or("Local");
+                    if rep_tx
+                        .send(PreviewReply {
+                            seq: req.seq,
+                            path: req.path,
+                            body,
+                            perm_chip,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    wake();
+                }
+            })
+            .expect("preview thread must spawn");
+        Self {
+            tx: req_tx,
+            rx: rep_rx,
+            latest,
+        }
+    }
+
+    fn request(&self, seq: u64, path: String, is_dir: bool) {
+        self.latest.store(seq, Ordering::Relaxed);
+        let _ = self.tx.send(PreviewReq { seq, path, is_dir });
+    }
 }
 
 fn load_preview(path: &str, is_dir: bool) -> PreviewBody {
@@ -605,26 +674,33 @@ pub struct FlokiApp {
     date_col_w: f32,
     /// Optional inline preview side pane (`Alt+P`).
     preview_open: bool,
-    /// Cached preview `(full_path, body)` for the currently selected item.
-    preview_cache: Option<(String, PreviewBody)>,
+    /// Cached preview `(full_path, body, perm_chip)` for the currently selected item.
+    preview_cache: Option<(String, PreviewBody, &'static str)>,
+    /// Async preview loader so arrow-keying never blocks the UI thread on disk I/O.
+    preview_worker: PreviewWorker,
+    preview_seq: u64,
 }
 
 impl FlokiApp {
     pub fn new(
+        ctx: egui::Context,
         hotkey: HotKey,
         tray: Option<tray::TrayHandles>,
         theme: theme::ThemeMode,
         visible: bool,
         startup: Option<bool>,
     ) -> Self {
-        let worker = Worker::spawn();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        let worker = Worker::spawn_with_wake(Arc::clone(&wake));
         // Kick off a status probe immediately so a missing service shows the
         // "Indexer not running" panel on the first frame.
         let _ = worker.tx.send(ToWorker::Status { seq: 0 });
         let (bg_tx, bg_rx) = mpsc::channel();
+        let meta = MetaWorker::spawn_with_wake(Arc::clone(&wake));
+        let preview_worker = PreviewWorker::spawn(wake);
         Self {
             worker,
-            meta: MetaWorker::spawn(),
+            meta,
             client_id: crate::client::make_client_id(),
             hotkey_id: hotkey.id(),
             tray,
@@ -710,6 +786,8 @@ impl FlokiApp {
             date_col_w: 132.0,
             preview_open: false,
             preview_cache: None,
+            preview_worker,
+            preview_seq: 0,
         }
     }
 
@@ -2221,12 +2299,14 @@ impl FlokiApp {
                                         self.request_search();
                                         self.focus_search = true;
                                     }
-                                    egui::Frame::new()
-                                        .fill(p.band)
-                                        .stroke(egui::Stroke::new(1.0, p.edge))
-                                        .corner_radius(egui::CornerRadius::same(2))
-                                        .inner_margin(egui::Margin::symmetric(6, 2))
-                                        .show(ui, |ui| { ui.label(RichText::new("Ctrl + K").size(11.0).color(p.muted)); });
+                                    if !has_active && !was_focused {
+                                        egui::Frame::new()
+                                            .fill(p.band)
+                                            .stroke(egui::Stroke::new(1.0, p.edge))
+                                            .corner_radius(egui::CornerRadius::same(2))
+                                            .inner_margin(egui::Margin::symmetric(6, 2))
+                                            .show(ui, |ui| { ui.label(RichText::new("Ctrl + K").size(11.0).color(p.muted)); });
+                                    }
                                     if has_active {
                                         let badge_text = if self.searching() {
                                             "Searching...".to_owned()
@@ -2494,6 +2574,43 @@ impl FlokiApp {
             rect.bottom() - 0.5,
             egui::Stroke::new(1.0, p.rule),
         );
+        // Process column-divider drags FIRST so header and rows render with the
+        // exact same column widths on the same frame (zero 1-frame drag flicker).
+        let pre_cols = column_rects(rect, self.name_col_frac, self.size_col_w, self.date_col_w);
+        let mut sep_states = [(false, false); 3];
+        for sep_idx in 0..3 {
+            let mid_x = (pre_cols[sep_idx].right() + pre_cols[sep_idx + 1].left()) * 0.5;
+            let hit_rect = egui::Rect::from_center_size(
+                egui::pos2(mid_x, rect.center().y),
+                egui::vec2(10.0, rect.height()),
+            );
+            let resp = ui
+                .interact(hit_rect, ui.id().with(("col-sep", sep_idx)), egui::Sense::drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            sep_states[sep_idx] = (resp.dragged(), resp.hovered());
+            if resp.dragged() {
+                let dx = resp.drag_delta().x;
+                if dx != 0.0 {
+                    let old_inner_w = (rect.width() - 2.0 * PAD - self.size_col_w - self.date_col_w - 48.0).max(1.0);
+                    let old_name_w = old_inner_w * self.name_col_frac;
+                    match sep_idx {
+                        0 => self.name_col_frac = (self.name_col_frac + dx / old_inner_w).clamp(0.20, 0.72),
+                        1 => {
+                            self.size_col_w = (self.size_col_w - dx).clamp(56.0, 160.0);
+                            let new_inner_w = (rect.width() - 2.0 * PAD - self.size_col_w - self.date_col_w - 48.0).max(1.0);
+                            self.name_col_frac = (old_name_w / new_inner_w).clamp(0.20, 0.72);
+                        }
+                        2 => {
+                            self.date_col_w = (self.date_col_w - dx).clamp(96.0, 210.0);
+                            let new_inner_w = (rect.width() - 2.0 * PAD - self.size_col_w - self.date_col_w - 48.0).max(1.0);
+                            self.name_col_frac = (old_name_w / new_inner_w).clamp(0.20, 0.72);
+                        }
+                        _ => {}
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         let cols = column_rects(rect, self.name_col_frac, self.size_col_w, self.date_col_w);
         let date = DateColumn::for_sort(self.sort);
         let (date_asc, date_desc) = date.sorts();
@@ -2539,34 +2656,17 @@ impl FlokiApp {
                 );
             }
         }
-        // Draggable column dividers between Name|Folder, Folder|Size, Size|Date.
-        let inner_w = (rect.width() - 2.0 * PAD - self.size_col_w - self.date_col_w - 48.0).max(1.0);
         for sep_idx in 0..3 {
             let mid_x = (cols[sep_idx].right() + cols[sep_idx + 1].left()) * 0.5;
-            let hit_rect = egui::Rect::from_center_size(
-                egui::pos2(mid_x, rect.center().y),
-                egui::vec2(10.0, rect.height()),
-            );
-            let resp = ui
-                .interact(hit_rect, ui.id().with(("col-sep", sep_idx)), egui::Sense::drag())
-                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-            let line_color = if resp.dragged() {
+            let (dragged, hovered) = sep_states[sep_idx];
+            let line_color = if dragged {
                 p.lantern
-            } else if resp.hovered() {
+            } else if hovered {
                 p.edge
             } else {
                 p.rule
             };
             painter.vline(mid_x, (rect.top() + 5.0)..=(rect.bottom() - 5.0), egui::Stroke::new(1.0, line_color));
-            if resp.dragged() {
-                let dx = resp.drag_delta().x;
-                match sep_idx {
-                    0 => self.name_col_frac = (self.name_col_frac + dx / inner_w).clamp(0.20, 0.72),
-                    1 => self.size_col_w = (self.size_col_w - dx).clamp(56.0, 160.0),
-                    2 => self.date_col_w = (self.date_col_w - dx).clamp(96.0, 210.0),
-                    _ => {}
-                }
-            }
         }
     }
 
@@ -2715,10 +2815,11 @@ impl FlokiApp {
     fn preview_pane(&mut self, ui: &mut egui::Ui, p: Palette) {
         if !self.preview_open { return; }
         let Some((_, hit, full_path)) = self.selected_hit() else { return; };
-        let needs_load = self.preview_cache.as_ref().is_none_or(|(cached_path, _)| cached_path != &full_path);
+        let needs_load = self.preview_cache.as_ref().is_none_or(|(cached_path, _, _)| cached_path != &full_path);
         if needs_load {
-            let body = load_preview(&full_path, hit.is_dir);
-            self.preview_cache = Some((full_path.clone(), body));
+            self.preview_seq += 1;
+            self.preview_worker.request(self.preview_seq, full_path.clone(), hit.is_dir);
+            self.preview_cache = Some((full_path.clone(), PreviewBody::Loading, "Local"));
         }
         let dark = ui.ctx().theme() == egui::Theme::Dark;
         let ctx = ui.ctx().clone();
@@ -2792,8 +2893,11 @@ impl FlokiApp {
                                 .max_height(content_h)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    if let Some((_, body)) = &self.preview_cache {
+                                    if let Some((_, body, _)) = &self.preview_cache {
                                         match body {
+                                            PreviewBody::Loading => {
+                                                caption(ui, "Loading preview...");
+                                            }
                                             PreviewBody::Text { content, truncated } => {
                                                 ui.label(theme::syntax_preview_job(content, p, dark, 12.0));
                                                 if *truncated { ui.add_space(6.0); caption(ui, "Showing first 32 KB."); }
@@ -2818,13 +2922,14 @@ impl FlokiApp {
                                 });
                             ui.add_space(8.0);
                             let ext_chip = if hit.is_dir { "Directory".to_owned() } else { hit.name.rsplit_once('.').map(|(_, e)| format!("{} File", e.to_ascii_uppercase())).unwrap_or_else(|| "File".to_owned()) };
-                            let kind_chip = match self.preview_cache.as_ref().map(|(_, b)| b) {
+                            let kind_chip = match self.preview_cache.as_ref().map(|(_, b, _)| b) {
                                 Some(PreviewBody::Text { .. }) => "Plain Text",
                                 Some(PreviewBody::Directory { .. }) => "Folder",
                                 Some(PreviewBody::Binary { .. }) => "Binary",
+                                Some(PreviewBody::Loading) => "Loading",
                                 _ => "Metadata",
                             };
-                            let perm_chip = std::fs::metadata(&full_path).map(|m| if m.permissions().readonly() { "Read-Only" } else { "Read/Write" }).unwrap_or("Local");
+                            let perm_chip = self.preview_cache.as_ref().map_or("Local", |(_, _, perm)| *perm);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                                 for chip_txt in [ext_chip.as_str(), kind_chip, "UTF-8", perm_chip] {
@@ -2883,15 +2988,21 @@ impl FlokiApp {
                         let scanning = matches!(s.state, floki_proto::IndexState::Scanning { .. });
                         let (dot_col, lbl) = if scanning { (p.lantern, "Scanning") } else if live { (theme::live_green(dark), "Live") } else { (p.muted, "Idle") };
                         let bg = if live && !scanning { theme::success_soft(dark) } else { p.band };
-                        let br = if live && !scanning { dot_col.gamma_multiply(0.35) } else { p.edge };
-                        egui::Frame::new().fill(bg).stroke(egui::Stroke::new(1.0, br)).corner_radius(egui::CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(7, 2)).show(ui, |ui| {
-                            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        let br = if live && !scanning { dot_col.gamma_multiply(0.30) } else { p.edge };
+                        // Stay in the parent right_to_left layout (label first, then dot)
+                        // so the badge hugs its content tightly instead of stretching across
+                        // the remaining status-bar width.
+                        egui::Frame::new()
+                            .fill(bg)
+                            .stroke(egui::Stroke::new(1.0, br))
+                            .corner_radius(egui::CornerRadius::same(2))
+                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                let (dr, _) = ui.allocate_exact_size(egui::vec2(7.0, 12.0), egui::Sense::hover());
-                                ui.painter().circle_filled(dr.center(), 3.2, dot_col);
                                 ui.label(RichText::new(lbl).size(11.5).color(dot_col));
+                                let (dr, _) = ui.allocate_exact_size(egui::vec2(6.0, 12.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 2.8, dot_col);
                             });
-                        });
                     }
                 });
             });
@@ -3086,8 +3197,11 @@ enum BgDone {
 impl eframe::App for FlokiApp {
     /// Non-rendering work; also runs while the window is hidden, so tray,
     /// hotkey, debounce, and polling keep working from the tray.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(100));
 
         // eframe applies this frame's commands after its forced first-frame
         // show, so the window is hidden again before the event loop pumps.
@@ -3114,6 +3228,11 @@ impl eframe::App for FlokiApp {
 
         self.drain_worker();
         self.drain_meta();
+        while let Ok(rep) = self.preview_worker.rx.try_recv() {
+            if rep.seq == self.preview_seq {
+                self.preview_cache = Some((rep.path, rep.body, rep.perm_chip));
+            }
+        }
         while let Ok(done) = self.bg_rx.try_recv() {
             match done {
                 BgDone::IndexerStart(result) => self.indexer_start_done(result),
@@ -3185,6 +3304,25 @@ impl eframe::App for FlokiApp {
             let _ = self.worker.tx.send(ToWorker::Status {
                 seq: self.status_seq,
             });
+        }
+
+        // Event-driven wakeups: worker/meta/preview threads call ctx.request_repaint()
+        // immediately on reply; here we only schedule the exact next timer due so
+        // idle frames stay quiet (no 10Hz GPU churn during window drag/resize).
+        let next_wake = if let Some(edit_at) = self.last_edit {
+            model::DEBOUNCE
+                .saturating_sub(now.duration_since(edit_at))
+                .max(Duration::from_millis(4))
+        } else if self.launch_pending || self.autostart_recheck_at.is_some() {
+            Duration::from_millis(200)
+        } else if self.visible {
+            let until_poll = poll_interval.saturating_sub(now.duration_since(self.last_status_poll));
+            until_poll.min(Duration::from_millis(350))
+        } else {
+            Duration::from_millis(250)
+        };
+        if !ctx.input(|i| i.pointer.any_down()) {
+            ctx.request_repaint_after(next_wake);
         }
     }
 
@@ -3448,6 +3586,7 @@ mod tests {
 
     fn test_app() -> FlokiApp {
         FlokiApp::new(
+            egui::Context::default(),
             HotKey::new(
                 Some(HotkeyModifiers::CONTROL | HotkeyModifiers::ALT),
                 Code::Space,

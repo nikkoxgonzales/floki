@@ -3947,9 +3947,13 @@ fn regex_fast_match(
     regex: &Regex,
 ) -> bool {
     let engine = || regex.is_match(name_str(name));
-    if guard_nl && name.contains(&b'\n') {
-        return engine();
-    }
+    let finish = |matched: bool| -> bool {
+        if matched && guard_nl && memchr::memchr(b'\n', name).is_some() {
+            engine()
+        } else {
+            matched
+        }
+    };
     // Fold one byte for comparison (ASCII-only path; non-ASCII bails out).
     let fold_byte = |b: u8| -> Option<u8> {
         if b >= 0x80 {
@@ -4014,7 +4018,7 @@ fn regex_fast_match(
             }
         }
         RegexFastKind::Prefix(pre) => match prefix_ok(name, pre) {
-            Some(ok) => ok,
+            Some(ok) => finish(ok),
             None => engine(),
         },
         RegexFastKind::Suffix(lit) => {
@@ -4022,7 +4026,7 @@ fn regex_fast_match(
                 return false;
             }
             match eq_lit(&name[name.len() - lit.len()..], lit) {
-                Some(ok) => ok,
+                Some(ok) => finish(ok),
                 None => engine(),
             }
         }
@@ -4030,13 +4034,16 @@ fn regex_fast_match(
             if name.len() < prefix_len(pre) + suf.len() {
                 return false;
             }
-            let pre_ok = prefix_ok(name, pre);
-            // Suffix region (non-overlapping by the length guard above).
-            let suf_ok = eq_lit(&name[name.len() - suf.len()..], suf);
-            match (pre_ok, suf_ok) {
-                (Some(true), Some(true)) => true,
-                (Some(_), Some(_)) => false,
-                _ => engine(),
+            match prefix_ok(name, pre) {
+                Some(false) => false,
+                Some(true) => match eq_lit(&name[name.len() - suf.len()..], suf) {
+                    Some(ok) => finish(ok),
+                    None => engine(),
+                },
+                None => match eq_lit(&name[name.len() - suf.len()..], suf) {
+                    Some(false) => false,
+                    _ => engine(),
+                },
             }
         }
     }
@@ -4146,14 +4153,15 @@ fn glob_fast_match(
     let engine = || regex.is_match(name_str(name));
     // `*` compiles to `.*`, which never spans `\n`: any affix verdict on a
     // newline-bearing name must come from the engine instead.
-    let has_newline = || name.contains(&b'\n');
-    match shape {
-        GlobShape::Substr => {
-            if has_newline() {
-                return engine();
-            }
-            lit.test(name)
+    let finish_star = |matched: bool| -> bool {
+        if matched && memchr::memchr(b'\n', name).is_some() {
+            engine()
+        } else {
+            matched
         }
+    };
+    match shape {
+        GlobShape::Substr => finish_star(lit.test(name)),
         GlobShape::Whole => {
             if name.len() != lit.bytes.len() {
                 return false;
@@ -4164,21 +4172,15 @@ fn glob_fast_match(
             }
         }
         GlobShape::Prefix => {
-            if has_newline() {
-                return engine();
-            }
             if name.len() < lit.bytes.len() {
                 return false;
             }
             match eq_folded_region(&name[..lit.bytes.len()], &lit.bytes, lit.folded) {
-                Ok(eq) => eq,
+                Ok(eq) => finish_star(eq),
                 Err(()) => engine(),
             }
         }
         GlobShape::Suffix => {
-            if has_newline() {
-                return engine();
-            }
             if name.len() < lit.bytes.len() {
                 return false;
             }
@@ -4187,25 +4189,26 @@ fn glob_fast_match(
                 &lit.bytes,
                 lit.folded,
             ) {
-                Ok(eq) => eq,
+                Ok(eq) => finish_star(eq),
                 Err(()) => engine(),
             }
         }
         GlobShape::PreSuffix => {
-            if has_newline() {
-                return engine();
-            }
             let suf = lit2.map(|l| l.bytes.as_slice()).unwrap_or(b"");
             let pre = lit.bytes.as_slice();
             if name.len() < pre.len() + suf.len() {
                 return false;
             }
-            let pre_eq = eq_folded_region(&name[..pre.len()], pre, lit.folded);
-            let suf_eq = eq_folded_region(&name[name.len() - suf.len()..], suf, lit.folded);
-            match (pre_eq, suf_eq) {
-                (Ok(true), Ok(true)) => true,
-                (Ok(_), Ok(_)) => false,
-                _ => engine(),
+            match eq_folded_region(&name[..pre.len()], pre, lit.folded) {
+                Ok(false) => false,
+                Ok(true) => match eq_folded_region(&name[name.len() - suf.len()..], suf, lit.folded) {
+                    Ok(eq) => finish_star(eq),
+                    Err(()) => engine(),
+                },
+                Err(()) => match eq_folded_region(&name[name.len() - suf.len()..], suf, lit.folded) {
+                    Ok(false) => false,
+                    _ => engine(),
+                },
             }
         }
     }
