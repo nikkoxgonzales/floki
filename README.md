@@ -76,7 +76,7 @@ Grab `floki-<version>-windows-x64.zip` from [Releases](https://github.com/nikkox
 > **Note:** Release binaries are built by GitHub Actions and are not code-signed yet, so Windows SmartScreen may prompt on first run (*More info* → *Run anyway*). You can verify any release archive against `SHA256SUMS.txt` or GitHub provenance:
 >
 > ```sh
-> gh attestation verify floki-v0.1.3-windows-x64.zip --repo nikkoxgonzales/floki
+> gh attestation verify floki-v0.1.4-windows-x64.zip --repo nikkoxgonzales/floki
 > ```
 
 ## Build from source
