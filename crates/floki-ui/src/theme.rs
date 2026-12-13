@@ -39,33 +39,50 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    base: Color32::from_rgb(0x1b, 0x1f, 0x24),
-    raised: Color32::from_rgb(0x22, 0x27, 0x2e),
-    band: Color32::from_rgb(0x2c, 0x33, 0x3c),
-    rule: Color32::from_rgb(0x2f, 0x35, 0x3d),
-    edge: Color32::from_rgb(0x4a, 0x52, 0x5c),
-    text: Color32::from_rgb(0xe6, 0xe3, 0xdc),
-    muted: Color32::from_rgb(0x8b, 0x93, 0x9c),
-    lantern: Color32::from_rgb(0xf0, 0xb4, 0x4c),
-    match_fg: Color32::from_rgb(0xf0, 0xb4, 0x4c),
+    base: Color32::from_rgb(0x15, 0x15, 0x17),
+    raised: Color32::from_rgb(0x23, 0x23, 0x24),
+    band: Color32::from_rgb(0x2c, 0x2c, 0x2e),
+    rule: Color32::from_rgb(0x31, 0x31, 0x33),
+    edge: Color32::from_rgb(0x3c, 0x3d, 0x41),
+    text: Color32::from_rgb(0xf9, 0xfa, 0xfb),
+    muted: Color32::from_rgb(0xad, 0xb2, 0xb8),
+    lantern: Color32::from_rgb(0x6e, 0xa0, 0xff),
+    match_fg: Color32::from_rgb(0x6e, 0xa0, 0xff),
     match_bg: Color32::TRANSPARENT,
-    error: Color32::from_rgb(0xf2, 0x8b, 0x82),
+    error: Color32::from_rgb(0xf2, 0x5a, 0x5a),
 };
 
 pub const LIGHT: Palette = Palette {
-    base: Color32::from_rgb(0xf6, 0xf6, 0xf3),
-    raised: Color32::from_rgb(0xec, 0xec, 0xe7),
-    band: Color32::from_rgb(0xe2, 0xe2, 0xdb),
-    rule: Color32::from_rgb(0xd9, 0xd9, 0xd2),
-    edge: Color32::from_rgb(0xb4, 0xb4, 0xab),
-    text: Color32::from_rgb(0x1f, 0x23, 0x28),
-    muted: Color32::from_rgb(0x6a, 0x71, 0x7a),
-    lantern: Color32::from_rgb(0xa8, 0x6a, 0x00),
-    match_fg: Color32::from_rgb(0x1f, 0x23, 0x28),
-    match_bg: Color32::from_rgb(0xfb, 0xe3, 0xb0),
-    error: Color32::from_rgb(0xb3, 0x26, 0x1e),
+    base: Color32::from_rgb(0xee, 0xf2, 0xf7),
+    raised: Color32::from_rgb(0xff, 0xff, 0xff),
+    band: Color32::from_rgb(0xe3, 0xe9, 0xf2),
+    rule: Color32::from_rgb(0xd9, 0xe0, 0xe9),
+    edge: Color32::from_rgb(0xd5, 0xdd, 0xe8),
+    text: Color32::from_rgb(0x0f, 0x11, 0x15),
+    muted: Color32::from_rgb(0x5f, 0x6a, 0x76),
+    lantern: Color32::from_rgb(0x2f, 0x5f, 0xcc),
+    match_fg: Color32::from_rgb(0x2f, 0x5f, 0xcc),
+    match_bg: Color32::from_rgb(0xe4, 0xed, 0xfd),
+    error: Color32::from_rgb(0xc0, 0x26, 0x26),
 };
 
+/// Soft accent surface for active controls and selection tints.
+#[must_use]
+pub fn accent_soft(dark: bool) -> Color32 {
+    if dark { Color32::from_rgb(0x25, 0x33, 0x4d) } else { Color32::from_rgb(0xe4, 0xed, 0xfd) }
+}
+
+/// Soft success surface for live status badges.
+#[must_use]
+pub fn success_soft(dark: bool) -> Color32 {
+    if dark { Color32::from_rgb(0x1e, 0x36, 0x29) } else { Color32::from_rgb(0xe6, 0xfa, 0xed) }
+}
+
+/// Recessed code / sidebar surface.
+#[must_use]
+pub fn code_bg(dark: bool) -> Color32 {
+    if dark { Color32::from_rgb(0x1b, 0x1b, 0x1c) } else { Color32::from_rgb(0xf3, 0xf6, 0xfa) }
+}
 /// Palette of the theme egui is currently showing.
 #[must_use]
 pub fn palette(ctx: &egui::Context) -> Palette {
@@ -77,7 +94,7 @@ pub fn palette(ctx: &egui::Context) -> Palette {
 }
 
 /// Query-line text size.
-pub const QUERY_SIZE: f32 = 18.0;
+pub const QUERY_SIZE: f32 = 16.0;
 /// Body text size (rows, settings).
 pub const BODY_SIZE: f32 = 14.0;
 /// Captions, header row, status line.
@@ -183,8 +200,8 @@ pub fn visuals(p: Palette, dark: bool) -> egui::Visuals {
         bg_fill: p.lantern.gamma_multiply(0.35),
         stroke: Stroke::new(1.5, p.lantern),
     };
-    v.window_corner_radius = CornerRadius::same(6);
-    v.menu_corner_radius = CornerRadius::same(6);
+    v.window_corner_radius = CornerRadius::same(8);
+    v.menu_corner_radius = CornerRadius::same(8);
     v.window_shadow = egui::Shadow::NONE;
     v.popup_shadow = egui::Shadow::NONE;
     v.window_stroke = Stroke::new(1.0, p.rule);
@@ -248,9 +265,9 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) {
 #[must_use]
 pub fn live_green(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(0x57, 0xab, 0x5a)
+        Color32::from_rgb(0x34, 0xd3, 0x99)
     } else {
-        Color32::from_rgb(0x21, 0x7a, 0x36)
+        Color32::from_rgb(0x04, 0x78, 0x57)
     }
 }
 
@@ -412,6 +429,166 @@ pub fn highlight_job(name: &str, ranges: &[(usize, usize)], p: Palette, size: f3
     job
 }
 
+/// Extension-aware category color for file/folder icons.
+#[must_use]
+pub fn icon_color_for_name(is_dir: bool, name: &str, p: Palette, dark: bool) -> Color32 {
+    if is_dir { return icon_color(IconKind::Folder, p, dark); }
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "txt" | "rtf" => if dark { Color32::from_rgb(0xfb, 0xbf, 0x24) } else { Color32::from_rgb(0xc2, 0x7d, 0x0e) },
+        "rs" => if dark { Color32::from_rgb(0xfb, 0x92, 0x3c) } else { Color32::from_rgb(0xc2, 0x41, 0x0c) },
+        "md" | "mdx" => if dark { Color32::from_rgb(0x9a, 0x8c, 0xf7) } else { Color32::from_rgb(0x43, 0x38, 0xca) },
+        "toml" | "json" | "yaml" | "yml" | "xml" | "ini" | "cfg" => if dark { Color32::from_rgb(0x6e, 0xa0, 0xff) } else { Color32::from_rgb(0x2f, 0x5f, 0xcc) },
+        "exe" | "dll" | "msi" | "bat" | "cmd" | "ps1" | "sh" => live_green(dark),
+        "log" => p.muted,
+        _ => icon_color(crate::model::icon_kind(false, name), p, dark),
+    }
+}
+
+/// Paint a larger 26 px document/folder icon for the preview header card.
+pub fn paint_large_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind, color: Color32) {
+    let c = rect.center();
+    if kind == IconKind::Folder {
+        let body = egui::Rect::from_center_size(c + egui::vec2(0.0, 2.0), egui::vec2(24.0, 16.5));
+        let tab = egui::Rect::from_min_size(body.min - egui::vec2(0.0, 4.0), egui::vec2(10.0, 5.0));
+        painter.rect_filled(tab, CornerRadius::same(2), color);
+        painter.rect_filled(body, CornerRadius::same(2), color);
+        return;
+    }
+    let w = 18.0; let h = 23.0; let fold = 6.0;
+    let min = c - egui::vec2(w / 2.0, h / 2.0);
+    let pts = vec![min, min + egui::vec2(w - fold, 0.0), min + egui::vec2(w, fold), min + egui::vec2(w, h), min + egui::vec2(0.0, h)];
+    let stroke = Stroke::new(1.5, color);
+    painter.add(egui::Shape::closed_line(pts, stroke));
+    painter.line_segment([min + egui::vec2(w - fold, 0.0), min + egui::vec2(w - fold, fold)], stroke);
+    painter.line_segment([min + egui::vec2(w - fold, fold), min + egui::vec2(w, fold)], stroke);
+    for (dy, len) in [(11.5, 10.0), (15.5, 10.0), (19.0, 6.5)] {
+        painter.line_segment([egui::pos2(min.x + 4.0, min.y + dy), egui::pos2(min.x + 4.0 + len, min.y + dy)], Stroke::new(1.25, color.gamma_multiply(0.8)));
+    }
+}
+
+/// Paint a 12 px quick-filter mini-icon (0=All, 1=Files, 2=Folders, 3=Docs, 4=Code, 5=Media).
+pub fn paint_filter_icon(painter: &egui::Painter, rect: egui::Rect, idx: usize, color: Color32) {
+    let c = rect.center();
+    let s = Stroke::new(1.25, color);
+    match idx {
+        0 => { painter.circle_stroke(c, 5.0, s); painter.circle_filled(c, 1.5, color); }
+        1 => { let r = egui::Rect::from_center_size(c, egui::vec2(8.5, 10.5)); painter.rect_stroke(r, CornerRadius::same(1), s, egui::StrokeKind::Middle); }
+        2 => {
+            let body = egui::Rect::from_center_size(c + egui::vec2(0.0, 1.0), egui::vec2(11.0, 7.5));
+            let tab = egui::Rect::from_min_size(body.min - egui::vec2(0.0, 2.0), egui::vec2(4.5, 2.5));
+            painter.rect_stroke(tab, CornerRadius::same(1), s, egui::StrokeKind::Middle);
+            painter.rect_stroke(body, CornerRadius::same(1), s, egui::StrokeKind::Middle);
+        }
+        3 => {
+            let r = egui::Rect::from_center_size(c, egui::vec2(8.5, 10.5));
+            painter.rect_stroke(r, CornerRadius::same(1), s, egui::StrokeKind::Middle);
+            painter.line_segment([egui::pos2(r.left() + 2.0, c.y - 1.5), egui::pos2(r.right() - 2.0, c.y - 1.5)], Stroke::new(1.0, color));
+            painter.line_segment([egui::pos2(r.left() + 2.0, c.y + 1.5), egui::pos2(r.right() - 3.0, c.y + 1.5)], Stroke::new(1.0, color));
+        }
+        4 => {
+            painter.line_segment([c + egui::vec2(-2.2, -3.0), c + egui::vec2(-5.2, 0.0)], s);
+            painter.line_segment([c + egui::vec2(-5.2, 0.0), c + egui::vec2(-2.2, 3.0)], s);
+            painter.line_segment([c + egui::vec2(2.2, -3.0), c + egui::vec2(5.2, 0.0)], s);
+            painter.line_segment([c + egui::vec2(5.2, 0.0), c + egui::vec2(2.2, 3.0)], s);
+        }
+        _ => {
+            let r = egui::Rect::from_center_size(c, egui::vec2(11.0, 8.5));
+            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            let tri = vec![c + egui::vec2(-1.8, -2.3), c + egui::vec2(2.6, 0.0), c + egui::vec2(-1.8, 2.3)];
+            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
+    }
+}
+
+/// Paint a crisp 3-bar sliders icon centred in `rect`.
+pub fn paint_sliders_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let c = rect.center();
+    let s = Stroke::new(1.25, color);
+    for (dy, kx) in [(-4.0, -2.5), (0.0, 2.5), (4.0, -1.0)] {
+        let y = c.y + dy;
+        painter.line_segment([egui::pos2(c.x - 6.0, y), egui::pos2(c.x + 6.0, y)], s);
+        painter.circle_filled(egui::pos2(c.x + kx, y), 1.8, color);
+    }
+}
+
+/// Paint a 12 px preview action icon (0=Open File, 1=Open Folder, 2=Copy Path).
+pub fn paint_action_icon(painter: &egui::Painter, rect: egui::Rect, idx: usize, color: Color32) {
+    let c = rect.center();
+    let s = Stroke::new(1.2, color);
+    match idx {
+        0 => {
+            let r = egui::Rect::from_center_size(c + egui::vec2(-0.5, 0.5), egui::vec2(9.0, 9.0));
+            painter.rect_stroke(r, CornerRadius::same(1), s, egui::StrokeKind::Middle);
+            painter.line_segment([c + egui::vec2(-0.5, 0.5), c + egui::vec2(4.5, -4.5)], s);
+            painter.line_segment([c + egui::vec2(1.5, -4.5), c + egui::vec2(4.5, -4.5)], s);
+            painter.line_segment([c + egui::vec2(4.5, -4.5), c + egui::vec2(4.5, -1.5)], s);
+        }
+        1 => paint_filter_icon(painter, rect, 2, color),
+        _ => {
+            let back = egui::Rect::from_center_size(c + egui::vec2(-1.5, -1.5), egui::vec2(7.0, 8.5));
+            let front = egui::Rect::from_center_size(c + egui::vec2(1.5, 1.5), egui::vec2(7.0, 8.5));
+            painter.rect_stroke(back, CornerRadius::same(1), s, egui::StrokeKind::Middle);
+            painter.rect_stroke(front, CornerRadius::same(1), s, egui::StrokeKind::Middle);
+        }
+    }
+}
+
+/// Format a Windows folder path as crisp breadcrumbs with muted ancestors and brighter leaf.
+#[must_use]
+pub fn breadcrumb_job(path: &str, p: Palette, size: f32, max_w: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let trimmed = path.trim_end_matches('\\');
+    let parts: Vec<&str> = trimmed.split('\\').filter(|s| !s.is_empty()).collect();
+    let display: &[&str] = if parts.len() > 1 && parts[0].ends_with(':') { &parts[1..] } else { &parts[..] };
+    let muted_fmt = TextFormat { font_id: egui::FontId::proportional(size), color: p.muted, ..Default::default() };
+    let sep_fmt = TextFormat { font_id: egui::FontId::proportional(size), color: p.edge, ..Default::default() };
+    let leaf_fmt = TextFormat { font_id: egui::FontId::proportional(size), color: p.text.lerp_to_gamma(p.muted, 0.2), ..Default::default() };
+    if display.is_empty() {
+        job.append(path, 0.0, muted_fmt);
+    } else {
+        let last = display.len() - 1;
+        for (i, seg) in display.iter().enumerate() {
+            if i > 0 { job.append("  \u{203A}  ", 0.0, sep_fmt.clone()); }
+            job.append(seg, 0.0, if i == last { leaf_fmt.clone() } else { muted_fmt.clone() });
+        }
+    }
+    if max_w > 0.0 { job.wrap = egui::text::TextWrapping::truncate_at_width(max_w); }
+    job
+}
+
+/// Lightweight monospace syntax-tinted LayoutJob for text/code previews.
+#[must_use]
+pub fn syntax_preview_job(text: &str, p: Palette, dark: bool, size: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let font = egui::FontId::monospace(size);
+    let base_fmt = TextFormat { font_id: font.clone(), color: p.text, ..Default::default() };
+    let comment_fmt = TextFormat { font_id: font.clone(), color: p.muted, ..Default::default() };
+    let accent_fmt = TextFormat { font_id: font.clone(), color: if dark { Color32::from_rgb(0xff, 0xa9, 0x4d) } else { Color32::from_rgb(0xe8, 0x59, 0x0c) }, ..Default::default() };
+    let string_fmt = TextFormat { font_id: font.clone(), color: if dark { Color32::from_rgb(0x69, 0xdb, 0x7c) } else { Color32::from_rgb(0x2f, 0x9e, 0x44) }, ..Default::default() };
+    let key_fmt = TextFormat { font_id: font, color: if dark { Color32::from_rgb(0x4d, 0xab, 0xf7) } else { Color32::from_rgb(0x1c, 0x7e, 0xd6) }, ..Default::default() };
+    for (line_idx, line) in text.lines().enumerate() {
+        if line_idx > 0 { job.append("\n", 0.0, base_fmt.clone()); }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
+            job.append(line, 0.0, comment_fmt.clone());
+        } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            job.append(line, 0.0, accent_fmt.clone());
+        } else if let Some((lhs, rhs)) = line.split_once('=') {
+            job.append(lhs, 0.0, key_fmt.clone());
+            job.append("=", 0.0, comment_fmt.clone());
+            let rtrim = rhs.trim();
+            if (rtrim.starts_with('"') && rtrim.ends_with('"')) || (rtrim.starts_with('\'') && rtrim.ends_with('\'')) {
+                job.append(rhs, 0.0, string_fmt.clone());
+            } else {
+                job.append(rhs, 0.0, accent_fmt.clone());
+            }
+        } else {
+            job.append(line, 0.0, base_fmt.clone());
+        }
+    }
+    job
+}
 #[cfg(test)]
 mod tests {
     use super::*;

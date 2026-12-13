@@ -34,7 +34,7 @@ fn catalog() -> Vec<HitRow> {
         let dir_no = i % 24;
         v.push(HitRow {
             name: format!("file_{i:05}.{ext}"),
-            path: format!(r"C:\data\project_{dir_no:02}"),
+            path: if i == 0 { std::env::var("FAKE_SAMPLE_DIR").unwrap_or_else(|_| format!(r"C:\data\project_{dir_no:02}")) } else { format!(r"C:\data\project_{dir_no:02}") },
             is_dir: false,
             size: Some(512 + (i as u64) * 137 % 4_000_000),
             modified_ms: Some(base_ms + (i as i64) * 3_600_000),

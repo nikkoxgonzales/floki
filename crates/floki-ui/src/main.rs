@@ -48,6 +48,7 @@ fn main() -> anyhow::Result<()> {
     let search = std::env::args().find_map(|a| a.strip_prefix("--search=").map(str::to_owned));
     // `--about` opens the About window (also how it gets screenshot-checked).
     let about = std::env::args().any(|a| a == "--about");
+    let preview = std::env::args().any(|a| a == "--preview");
     // `--theme=dark|light|system` overrides the stored theme for this run.
     let theme_arg =
         std::env::args().find_map(|a| a.strip_prefix("--theme=").map(theme::ThemeMode::from_str));
@@ -81,7 +82,7 @@ fn main() -> anyhow::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Floki")
-            .with_inner_size([960.0, 640.0])
+            .with_inner_size([1120.0, 660.0])
             .with_min_inner_size([640.0, 400.0])
             .with_icon(std::sync::Arc::new(eframe::egui::IconData {
                 rgba: icon_art::render(64),
@@ -120,6 +121,9 @@ fn main() -> anyhow::Result<()> {
             }
             app.set_mcp_config(floki_mcp::McpConfig::load());
             app.launch(settings, search);
+            if preview {
+                app.set_preview_open(true);
+            }
             if about {
                 app.open_about();
             }

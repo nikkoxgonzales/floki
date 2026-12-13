@@ -33,9 +33,9 @@ use crate::{actions, menu, startup, tray};
 use floki_mcp::{McpConfig, McpServer, PipeBackend};
 
 /// Result row height.
-const ROW_HEIGHT: f32 = 29.0;
+const ROW_HEIGHT: f32 = 34.0;
 /// Column header height.
-const HEADER_HEIGHT: f32 = 28.0;
+const HEADER_HEIGHT: f32 = 32.0;
 /// Left/right padding of the list, header, and query line.
 const PAD: f32 = 14.0;
 /// Keyboard page step until the list has been laid out once.
@@ -413,16 +413,27 @@ fn paint_band(
     p: Palette,
     selected: bool,
     hovered: bool,
-    odd: bool,
+    _odd: bool,
 ) {
     if selected {
-        painter.rect_filled(rect, 0.0, p.band);
-        let edge = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height()));
-        painter.rect_filled(edge, 0.0, p.lantern);
-    } else if hovered {
-        painter.rect_filled(rect, 0.0, p.raised);
-    } else if odd {
-        painter.rect_filled(rect, 0.0, p.base.lerp_to_gamma(p.raised, 0.45));
+        let card = rect.shrink2(egui::vec2(6.0, 2.0));
+        painter.rect_filled(card, egui::CornerRadius::same(4), p.band);
+        painter.rect_stroke(card, egui::CornerRadius::same(4), egui::Stroke::new(1.0, p.edge), egui::StrokeKind::Inside);
+        let edge = egui::Rect::from_min_size(
+            egui::pos2(card.left(), card.top() + 3.0),
+            egui::vec2(3.0, (card.height() - 6.0).max(4.0)),
+        );
+        painter.rect_filled(edge, egui::CornerRadius::same(2), p.lantern);
+    } else {
+        if hovered {
+            let card = rect.shrink2(egui::vec2(6.0, 2.0));
+            painter.rect_filled(card, egui::CornerRadius::same(4), p.raised);
+        }
+        painter.hline(
+            (rect.left() + 8.0)..=(rect.right() - 8.0),
+            rect.bottom() - 0.5,
+            egui::Stroke::new(1.0, p.rule.gamma_multiply(0.6)),
+        );
     }
 }
 
@@ -703,6 +714,8 @@ impl FlokiApp {
     }
 
     /// Effective query sent to the indexer (user query + quick-filter strip).
+    pub fn set_preview_open(&mut self, open: bool) { self.preview_open = open; }
+
     fn effective_query(&self) -> String {
         compose_query(&self.query, self.quick_filter, self.match_case, self.use_regex)
     }
@@ -2154,14 +2167,10 @@ impl FlokiApp {
     /// Query bar: rounded pill input with focus ring, embedded search icon,
     /// match-count badge, clear button, plus preview toggle and `⋯` menu.
     fn query_line(&mut self, ui: &mut egui::Ui, p: Palette) -> egui::Id {
+        let dark = ui.ctx().theme() == egui::Theme::Dark;
         let frame = egui::Frame::new()
             .fill(p.base)
-            .inner_margin(egui::Margin {
-                left: PAD as i8,
-                right: PAD as i8,
-                top: 10,
-                bottom: 6,
-            });
+            .inner_margin(egui::Margin { left: PAD as i8, right: PAD as i8, top: 14, bottom: 8 });
         let search_id_mem = ui.id().with("query-input");
         let was_focused = ui.ctx().memory(|m| m.has_focus(search_id_mem));
         Panel::top("query")
@@ -2169,62 +2178,41 @@ impl FlokiApp {
             .show_separator_line(false)
             .show(ui, |ui| {
                 let mut resp_id = search_id_mem;
+                let avail = ui.available_width();
+                let bar_w = (avail - 32.0).clamp(280.0, 680.0);
+                let side_pad = ((avail - bar_w) * 0.5).max(0.0);
                 ui.horizontal(|ui| {
-                    const OUTER_RIGHT_W: f32 = 72.0;
-                    let pill_w = (ui.available_width() - OUTER_RIGHT_W).max(220.0);
-                    let border = if was_focused {
-                        egui::Stroke::new(1.5, p.lantern)
-                    } else {
-                        egui::Stroke::new(1.0, p.edge)
-                    };
+                    if side_pad > 0.0 { ui.add_space(side_pad); }
+                    let border = if was_focused { egui::Stroke::new(1.5, p.lantern) } else { egui::Stroke::new(1.0, p.edge) };
                     egui::Frame::new()
                         .fill(p.raised)
                         .stroke(border)
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
                         .show(ui, |ui| {
-                            ui.set_width((pill_w - 22.0).max(180.0));
-                            ui.set_min_height(30.0);
+                            ui.set_width((bar_w - 26.0).max(200.0));
+                            ui.set_min_height(28.0);
                             ui.horizontal(|ui| {
-                                let (icon_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(20.0, 28.0),
-                                    egui::Sense::hover(),
-                                );
-                                let icon_color = if was_focused { p.lantern } else { p.muted };
-                                theme::paint_search_icon(ui.painter(), icon_rect, icon_color);
+                                let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 28.0), egui::Sense::hover());
+                                theme::paint_search_icon(ui.painter(), icon_rect, if was_focused { p.lantern } else { p.muted });
                                 let has_active = self.has_active_search();
-                                let right_reserve = if has_active { 140.0 } else { 8.0 };
-                                let edit_w = (ui.available_width() - right_reserve).max(120.0);
+                                let right_reserve = if has_active { 235.0 } else { 78.0 };
+                                let edit_w = (ui.available_width() - right_reserve).max(100.0);
                                 let edit = TextEdit::singleline(&mut self.query)
                                     .id(search_id_mem)
                                     .frame(egui::Frame::NONE)
                                     .font(FontId::new(theme::QUERY_SIZE, theme::semibold()))
-                                    .hint_text(
-                                        RichText::new("Search files, folders, or ext:rs path:src")
-                                            .size(theme::QUERY_SIZE - 1.0)
-                                            .color(p.muted),
-                                    )
+                                    .hint_text(RichText::new("Search files, folders, or ext:rs path:src").size(15.0).color(p.muted))
                                     .margin(egui::Margin::ZERO)
                                     .desired_width(edit_w);
                                 let resp = ui.add_sized(egui::vec2(edit_w, 28.0), edit);
                                 resp_id = resp.id;
-                                if self.focus_search {
-                                    resp.request_focus();
-                                    self.focus_search = false;
-                                }
-                                if resp.changed() {
-                                    self.last_edit = Some(Instant::now());
-                                }
+                                if self.focus_search { resp.request_focus(); self.focus_search = false; }
+                                if resp.changed() { self.last_edit = Some(Instant::now()); }
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
                                     if (!self.query.is_empty() || self.quick_filter != QuickFilter::All)
-                                        && ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("×").size(16.0).color(p.muted),
-                                                )
-                                                .frame_when_inactive(false)
-                                                .min_size(egui::vec2(22.0, 22.0)),
-                                            )
+                                        && ui.add(egui::Button::new(RichText::new("\u{00D7}").size(16.0).color(p.muted)).frame_when_inactive(false).min_size(egui::vec2(22.0, 22.0)))
                                             .on_hover_text("Clear search (Esc)")
                                             .clicked()
                                     {
@@ -2233,120 +2221,92 @@ impl FlokiApp {
                                         self.request_search();
                                         self.focus_search = true;
                                     }
+                                    egui::Frame::new()
+                                        .fill(p.band)
+                                        .stroke(egui::Stroke::new(1.0, p.edge))
+                                        .corner_radius(egui::CornerRadius::same(2))
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| { ui.label(RichText::new("Ctrl + K").size(11.0).color(p.muted)); });
                                     if has_active {
                                         let badge_text = if self.searching() {
-                                            "Searching…".to_owned()
+                                            "Searching...".to_owned()
                                         } else {
-                                            model::match_count_text(self.total)
+                                            format!("{} found", model::match_count_text(self.total))
                                         };
                                         egui::Frame::new()
-                                            .fill(p.band)
-                                            .corner_radius(egui::CornerRadius::same(10))
-                                            .inner_margin(egui::Margin::symmetric(8, 2))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(badge_text)
-                                                        .size(theme::SMALL_SIZE - 0.5)
-                                                        .color(p.muted),
-                                                );
-                                            });
+                                            .fill(theme::accent_soft(dark))
+                                            .stroke(egui::Stroke::new(1.0, p.lantern.gamma_multiply(0.35)))
+                                            .corner_radius(egui::CornerRadius::same(2))
+                                            .inner_margin(egui::Margin::symmetric(7, 2))
+                                            .show(ui, |ui| { ui.label(RichText::new(badge_text).size(11.5).color(p.lantern)); });
                                     }
                                 });
                             });
                         });
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let dots = menu_dots(ui, p);
-                        egui::Popup::menu(&dots).show(|ui| self.main_menu(ui));
-                        let (prev_rect, prev_resp) = ui.allocate_exact_size(
-                            egui::vec2(28.0, 28.0),
-                            egui::Sense::click(),
-                        );
-                        if self.preview_open || prev_resp.hovered() {
-                            let fill = if self.preview_open {
-                                p.lantern.gamma_multiply(0.18)
-                            } else {
-                                p.band
-                            };
-                            ui.painter().rect_filled(prev_rect, egui::CornerRadius::same(5), fill);
-                        }
-                        let prev_color = if self.preview_open {
-                            p.lantern
-                        } else if prev_resp.hovered() {
-                            p.text
-                        } else {
-                            p.muted
-                        };
-                        theme::paint_preview_icon(ui.painter(), prev_rect, prev_color, self.preview_open);
-                        if prev_resp
-                            .on_hover_text("Toggle preview pane (Alt+P)")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.preview_open = !self.preview_open;
-                        }
-                    });
                 });
                 resp_id
             })
             .inner
     }
 
-    /// Slim quick-filter strip below the query bar.
+    /// Centered quick-filter control strip below the search bar (strict 4px controls, 2px marks).
     fn filter_strip(&mut self, ui: &mut egui::Ui, p: Palette) {
         let dark = ui.ctx().theme() == egui::Theme::Dark;
         let frame = egui::Frame::new()
             .fill(p.base)
-            .inner_margin(egui::Margin {
-                left: PAD as i8,
-                right: PAD as i8,
-                top: 0,
-                bottom: 8,
-            });
+            .inner_margin(egui::Margin { left: PAD as i8, right: PAD as i8, top: 0, bottom: 12 });
         Panel::top("filters")
             .frame(frame)
             .show_separator_line(false)
             .show(ui, |ui| {
                 let mut changed = false;
+                let avail = ui.available_width();
+                let approx_bar_w = 590.0_f32;
+                let left_pad = ((avail - approx_bar_w) * 0.5).max(0.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    for filter in QuickFilter::ALL {
+                    if left_pad > 0.0 { ui.add_space(left_pad); }
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (idx, filter) in QuickFilter::ALL.into_iter().enumerate() {
                         let active = self.quick_filter == filter;
-                        if filter_chip(ui, filter.label(), active, p, dark).clicked() && !active {
+                        if icon_filter_btn(ui, filter.label(), idx, active, p, dark).clicked() && !active {
                             self.quick_filter = filter;
                             changed = true;
                         }
                     }
-                    ui.add_space(4.0);
-                    let (sep_r, _) = ui.allocate_exact_size(egui::vec2(1.0, 16.0), egui::Sense::hover());
+                    ui.add_space(2.0);
+                    let (sep_r, _) = ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
                     ui.painter().vline(sep_r.center().x, sep_r.y_range(), egui::Stroke::new(1.0, p.rule));
-                    ui.add_space(4.0);
-                    if filter_chip(ui, "Aa Case", self.match_case, p, dark)
-                        .on_hover_text("Match case (case:)")
-                        .clicked()
-                    {
+                    ui.add_space(2.0);
+                    if modifier_btn(ui, "Case", "Aa", self.match_case, p, dark).on_hover_text("Match case (case:)").clicked() {
                         self.match_case = !self.match_case;
                         changed = true;
                     }
-                    if filter_chip(ui, ".* Regex", self.use_regex, p, dark)
-                        .on_hover_text("Regular expression (regex:)")
-                        .clicked()
-                    {
+                    if modifier_btn(ui, "Regex", ".*", self.use_regex, p, dark).on_hover_text("Regular expression (regex:)").clicked() {
                         self.use_regex = !self.use_regex;
                         changed = true;
                     }
+                    let (menu_rect, menu_resp) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+                    ui.painter().rect_filled(menu_rect, egui::CornerRadius::same(4), if menu_resp.hovered() { p.band } else { p.raised });
+                    ui.painter().rect_stroke(menu_rect, egui::CornerRadius::same(4), egui::Stroke::new(1.0, p.edge), egui::StrokeKind::Inside);
+                    theme::paint_sliders_icon(ui.painter(), menu_rect, if menu_resp.hovered() { p.text } else { p.muted });
+                    let menu_resp = menu_resp.on_hover_text("Options, Theme & Settings").on_hover_cursor(egui::CursorIcon::PointingHand);
+                    egui::Popup::menu(&menu_resp).show(|ui| self.main_menu(ui));
+
+                    let (prev_rect, prev_resp) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+                    let prev_fill = if self.preview_open { theme::accent_soft(dark) } else if prev_resp.hovered() { p.band } else { p.raised };
+                    let prev_stroke = if self.preview_open { p.lantern } else { p.edge };
+                    ui.painter().rect_filled(prev_rect, egui::CornerRadius::same(4), prev_fill);
+                    ui.painter().rect_stroke(prev_rect, egui::CornerRadius::same(4), egui::Stroke::new(1.0, prev_stroke), egui::StrokeKind::Inside);
+                    theme::paint_preview_icon(ui.painter(), prev_rect, if self.preview_open { p.lantern } else if prev_resp.hovered() { p.text } else { p.muted }, self.preview_open);
+                    if prev_resp.on_hover_text("Toggle preview pane (Alt+P)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.preview_open = !self.preview_open;
+                    }
                 });
-                let bottom_y = ui.max_rect().bottom() + 7.5;
-                ui.painter().hline(
-                    (ui.max_rect().left() - PAD)..=(ui.max_rect().right() + PAD),
-                    bottom_y,
-                    egui::Stroke::new(1.0, p.rule),
-                );
-                if changed {
-                    self.request_search();
-                }
+                let bottom_y = ui.max_rect().bottom() + 11.5;
+                ui.painter().hline((ui.max_rect().left() - PAD)..=(ui.max_rect().right() + PAD), bottom_y, egui::Stroke::new(1.0, p.rule));
+                if changed { self.request_search(); }
             });
     }
-
     /// Start screen: centered card with indexed drive pills and clickable query chips.
     fn start_screen(&mut self, ui: &mut egui::Ui, p: Palette) {
         let dark = ui.ctx().theme() == egui::Theme::Dark;
@@ -2539,7 +2499,7 @@ impl FlokiApp {
         let (date_asc, date_desc) = date.sorts();
         let headers = [
             ("Name", Some((Sort::NameAsc, Sort::NameDesc)), false),
-            ("Folder", Some((Sort::PathAsc, Sort::PathDesc)), false),
+            ("Location / Folder", Some((Sort::PathAsc, Sort::PathDesc)), false),
             ("Size", None, true),
             (date.title(), Some((date_asc, date_desc)), false),
         ];
@@ -2653,7 +2613,7 @@ impl FlokiApp {
                     egui::vec2(15.0, 15.0),
                 );
                 let kind = model::icon_kind(hit.is_dir, &hit.name);
-                let icon_color = theme::icon_color(kind, p, dark);
+                let icon_color = theme::icon_color_for_name(hit.is_dir, &hit.name, p, dark);
                 theme::paint_icon(&painter, icon, kind, icon_color);
                 let name_cell = cols[0].with_min_x(cols[0].left() + 25.0);
                 let mut name_job = if terms.is_empty() {
@@ -2667,7 +2627,7 @@ impl FlokiApp {
                 paint_text(
                     &painter,
                     cols[1],
-                    one_line(&hit.path, theme::SMALL_SIZE + 0.5, p.muted, cols[1].width()),
+                    theme::breadcrumb_job(&hit.path, p, theme::SMALL_SIZE + 0.5, cols[1].width()),
                     false,
                 );
                 let size = if hit.is_dir {
@@ -2753,153 +2713,138 @@ impl FlokiApp {
 
     /// Optional inline preview side pane (`Alt+P`).
     fn preview_pane(&mut self, ui: &mut egui::Ui, p: Palette) {
-        if !self.preview_open {
-            return;
-        }
-        let Some((_, hit, full_path)) = self.selected_hit() else {
-            return;
-        };
-        let needs_load = self
-            .preview_cache
-            .as_ref()
-            .is_none_or(|(cached_path, _)| cached_path != &full_path);
+        if !self.preview_open { return; }
+        let Some((_, hit, full_path)) = self.selected_hit() else { return; };
+        let needs_load = self.preview_cache.as_ref().is_none_or(|(cached_path, _)| cached_path != &full_path);
         if needs_load {
             let body = load_preview(&full_path, hit.is_dir);
             self.preview_cache = Some((full_path.clone(), body));
         }
         let dark = ui.ctx().theme() == egui::Theme::Dark;
         let ctx = ui.ctx().clone();
-        let frame = egui::Frame::new()
-            .fill(p.raised)
-            .inner_margin(egui::Margin::same(14));
+        let frame = egui::Frame::new().fill(p.base).inner_margin(egui::Margin::ZERO);
         Panel::right("preview")
             .resizable(true)
-            .default_size(320.0)
-            .min_size(240.0)
-            .max_size(520.0)
+            .default_size(340.0)
+            .min_size(260.0)
+            .max_size(540.0)
             .frame(frame)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (ir, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    let kind = model::icon_kind(hit.is_dir, &hit.name);
-                    theme::paint_icon(ui.painter(), ir, kind, theme::icon_color(kind, p, dark));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&hit.name)
-                                .family(theme::semibold())
-                                .size(14.5),
-                        )
-                        .truncate(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("×").size(15.0).color(p.muted))
-                                    .frame_when_inactive(false),
-                            )
-                            .on_hover_text("Close preview (Alt+P)")
-                            .clicked()
-                        {
-                            self.preview_open = false;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(RichText::new(&full_path).size(theme::SMALL_SIZE - 0.5).color(p.muted))
-                        .wrap(),
-                );
-                ui.add_space(6.0);
-                let mut meta_parts: Vec<String> = Vec::new();
-                if hit.is_dir {
-                    meta_parts.push("Folder".to_owned());
-                } else if let Some(sz) = hit.size {
-                    meta_parts.push(model::format_size(sz));
-                }
-                if let Some(ms) = hit.modified_ms {
-                    meta_parts.push(format!("Modified {}", model::format_time_ms(Some(ms))));
-                }
-                if !meta_parts.is_empty() {
-                    ui.label(RichText::new(meta_parts.join("  ·  ")).size(theme::SMALL_SIZE).color(p.muted));
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.small_button("Open").clicked() {
-                        self.open_selected();
-                    }
-                    if ui.small_button("Reveal").clicked() {
-                        self.apply_menu_item(menu::Item::Reveal, &ctx);
-                    }
-                    if ui.small_button("Copy path").clicked() {
-                        ctx.copy_text(full_path.clone());
-                    }
-                });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-                egui::ScrollArea::both()
-                    .id_salt("preview-body")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if let Some((_, body)) = &self.preview_cache {
-                            match body {
-                                PreviewBody::Text { content, truncated } => {
-                                    ui.label(
-                                        RichText::new(content)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(p.text),
-                                    );
-                                    if *truncated {
-                                        ui.add_space(6.0);
-                                        caption(ui, "Showing first 32 KB.");
-                                    }
-                                }
-                                PreviewBody::Directory { entries, total } => {
-                                    caption(ui, &format!("{total} items"));
-                                    ui.add_space(4.0);
-                                    for (name, is_dir) in entries {
-                                        let prefix = if *is_dir { "[dir] " } else { "" };
-                                        ui.label(
-                                            RichText::new(format!("{prefix}{name}"))
-                                                .size(theme::SMALL_SIZE + 0.5)
-                                                .color(if *is_dir { p.lantern } else { p.text }),
-                                        );
-                                    }
-                                    if *total > entries.len() {
-                                        ui.add_space(4.0);
-                                        caption(ui, &format!("… and {} more", total - entries.len()));
-                                    }
-                                }
-                                PreviewBody::Binary { hex_preview, byte_len } => {
-                                    caption(ui, &format!("Binary file ({})", model::format_size(*byte_len)));
-                                    ui.add_space(6.0);
-                                    if !hex_preview.is_empty() {
-                                        ui.label(
-                                            RichText::new(hex_preview)
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(p.muted),
-                                        );
-                                    }
-                                }
-                                PreviewBody::Unavailable(msg) => {
-                                    caption(ui, msg);
-                                }
+                let (hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_HEIGHT), egui::Sense::hover());
+                let hp = ui.painter_at(hdr_rect);
+                hp.rect_filled(hdr_rect, 0.0, p.raised);
+                hp.hline(hdr_rect.x_range(), hdr_rect.bottom() - 0.5, egui::Stroke::new(1.0, p.rule));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(hdr_rect.shrink2(egui::vec2(14.0, 0.0))), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.label(RichText::new("PREVIEW:").size(theme::SMALL_SIZE).color(p.muted));
+                        ui.add(egui::Label::new(RichText::new(&hit.name).family(theme::semibold()).size(theme::SMALL_SIZE + 0.5).color(p.text)).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("\u{00D7}").size(15.0).color(p.muted)).frame_when_inactive(false)).on_hover_text("Close preview (Alt+P)").clicked() {
+                                self.preview_open = false;
                             }
-                        }
+                        });
                     });
+                });
+                egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(p.raised)
+                        .stroke(egui::Stroke::new(1.0, p.rule))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let (ir, _) = ui.allocate_exact_size(egui::vec2(30.0, 32.0), egui::Sense::hover());
+                                let kind = model::icon_kind(hit.is_dir, &hit.name);
+                                let col = theme::icon_color_for_name(hit.is_dir, &hit.name, p, dark);
+                                theme::paint_large_icon(ui.painter(), ir, kind, col);
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.add(egui::Label::new(RichText::new(&hit.name).family(theme::semibold()).size(15.0).color(p.text)).truncate());
+                                    ui.add(egui::Label::new(RichText::new(&full_path).size(11.5).color(p.muted)).truncate());
+                                });
+                            });
+                            ui.add_space(8.0);
+                            let mut meta_parts: Vec<String> = Vec::new();
+                            if hit.is_dir { meta_parts.push("Folder".to_owned()); } else if let Some(sz) = hit.size { meta_parts.push(model::format_size(sz)); }
+                            if let Some(ms) = hit.modified_ms { meta_parts.push(format!("Modified: {}", model::format_time_ms(Some(ms)))); }
+                            if !meta_parts.is_empty() { ui.label(RichText::new(meta_parts.join("   ")).size(11.5).color(p.muted)); }
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if preview_action_btn(ui, "Open File", 0, p).clicked() { self.open_selected(); }
+                                if preview_action_btn(ui, "Open Folder", 1, p).clicked() { self.apply_menu_item(menu::Item::Reveal, &ctx); }
+                                if preview_action_btn(ui, "Copy Path", 2, p).clicked() { self.apply_menu_item(menu::Item::CopyPath, &ctx); }
+                            });
+                        });
+                    ui.add_space(10.0);
+                    egui::Frame::new()
+                        .fill(theme::code_bg(dark))
+                        .stroke(egui::Stroke::new(1.0, p.rule))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let content_h = (ui.available_height() - 34.0).max(80.0);
+                            egui::ScrollArea::both()
+                                .id_salt("preview-scroll")
+                                .max_height(content_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if let Some((_, body)) = &self.preview_cache {
+                                        match body {
+                                            PreviewBody::Text { content, truncated } => {
+                                                ui.label(theme::syntax_preview_job(content, p, dark, 12.0));
+                                                if *truncated { ui.add_space(6.0); caption(ui, "Showing first 32 KB."); }
+                                            }
+                                            PreviewBody::Directory { entries, total } => {
+                                                caption(ui, &format!("{total} items"));
+                                                ui.add_space(4.0);
+                                                for (name, is_dir) in entries {
+                                                    let prefix = if *is_dir { "[dir] " } else { "" };
+                                                    ui.label(RichText::new(format!("{prefix}{name}")).size(theme::SMALL_SIZE + 0.5).color(if *is_dir { p.lantern } else { p.text }));
+                                                }
+                                                if *total > entries.len() { ui.add_space(4.0); caption(ui, &format!("... and {} more", total - entries.len())); }
+                                            }
+                                            PreviewBody::Binary { hex_preview, byte_len } => {
+                                                caption(ui, &format!("Binary file ({})", model::format_size(*byte_len)));
+                                                ui.add_space(6.0);
+                                                if !hex_preview.is_empty() { ui.label(RichText::new(hex_preview).monospace().size(11.0).color(p.muted)); }
+                                            }
+                                            PreviewBody::Unavailable(msg) => caption(ui, msg),
+                                        }
+                                    }
+                                });
+                            ui.add_space(8.0);
+                            let ext_chip = if hit.is_dir { "Directory".to_owned() } else { hit.name.rsplit_once('.').map(|(_, e)| format!("{} File", e.to_ascii_uppercase())).unwrap_or_else(|| "File".to_owned()) };
+                            let kind_chip = match self.preview_cache.as_ref().map(|(_, b)| b) {
+                                Some(PreviewBody::Text { .. }) => "Plain Text",
+                                Some(PreviewBody::Directory { .. }) => "Folder",
+                                Some(PreviewBody::Binary { .. }) => "Binary",
+                                _ => "Metadata",
+                            };
+                            let perm_chip = std::fs::metadata(&full_path).map(|m| if m.permissions().readonly() { "Read-Only" } else { "Read/Write" }).unwrap_or("Local");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                for chip_txt in [ext_chip.as_str(), kind_chip, "UTF-8", perm_chip] {
+                                    egui::Frame::new()
+                                        .fill(p.raised)
+                                        .stroke(egui::Stroke::new(1.0, p.edge))
+                                        .corner_radius(egui::CornerRadius::same(2))
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| { ui.label(RichText::new(chip_txt).size(10.5).color(p.muted)); });
+                                }
+                            });
+                        });
+                });
             });
     }
 
-    /// Upgraded status bar: selected item path + keyboard hints on the left;
-    /// live watch dot, query timing, and index stats on the right.
+    /// Status bar: selected path on left; crisp 2px badges on right.
     fn status_line(&mut self, ui: &mut egui::Ui, p: Palette) {
         let dark = ui.ctx().theme() == egui::Theme::Dark;
-        let frame = egui::Frame::new()
-            .fill(p.raised)
-            .stroke(egui::Stroke::new(1.0, p.rule))
-            .inner_margin(egui::Margin::symmetric(PAD as i8, 5));
+        let frame = egui::Frame::new().fill(p.raised).stroke(egui::Stroke::new(1.0, p.rule)).inner_margin(egui::Margin::symmetric(PAD as i8, 6));
         Panel::bottom("status").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let selected_path = self.selected_hit().map(|(_, _, path)| path);
@@ -2910,73 +2855,43 @@ impl FlokiApp {
                 } else if let Some(e) = &self.action_error {
                     (e.clone(), p.error, None)
                 } else if let Some(n) = self.indexing_notice() {
-                    (
-                        n,
-                        p.lantern,
-                        Some(
-                            "Floki is still reading this drive. Files it hasn't reached yet \
-                             are missing from results; the results refresh when it finishes.",
-                        ),
-                    )
+                    (n, p.lantern, Some("Floki is still reading this drive. Files it hasn't reached yet are missing from results; the results refresh when it finishes."))
                 } else if let Some(path) = selected_path {
-                    (path, p.text.lerp_to_gamma(p.muted, 0.25), None)
+                    (path, p.text.lerp_to_gamma(p.muted, 0.2), None)
                 } else if let Some(n) = self.truncation_note() {
                     (n, p.muted, None)
                 } else {
-                    (
-                        "Enter Open  ·  Ctrl+Enter Reveal  ·  Ctrl+C Copy  ·  Alt+P Preview".to_owned(),
-                        p.muted,
-                        None,
-                    )
+                    ("Enter Open  \u{00B7}  Ctrl+Enter Reveal  \u{00B7}  Ctrl+C Copy  \u{00B7}  Alt+P Preview".to_owned(), p.muted, None)
                 };
-                let right_w = 320.0;
-                ui.allocate_ui(
-                    egui::vec2((ui.available_width() - right_w).max(100.0), 18.0),
-                    |ui| {
-                        let hover_full = text.clone();
-                        let label = ui.add(
-                            egui::Label::new(
-                                RichText::new(text).size(theme::SMALL_SIZE).color(color),
-                            )
-                            .truncate(),
-                        );
-                        if let Some(h) = hover {
-                            label.on_hover_text(h);
-                        } else if !hover_full.is_empty() {
-                            label.on_hover_text(hover_full);
-                        }
-                    },
-                );
+                let right_w = 370.0;
+                ui.allocate_ui(egui::vec2((ui.available_width() - right_w).max(100.0), 20.0), |ui| {
+                    let hover_full = text.clone();
+                    let label = ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL_SIZE).color(color)).truncate());
+                    if let Some(h) = hover { label.on_hover_text(h); } else if !hover_full.is_empty() { label.on_hover_text(hover_full); }
+                });
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if let Some((files, mem)) = self.index_text() {
-                        ui.label(RichText::new(mem).size(theme::SMALL_SIZE).color(p.muted))
-                            .on_hover_text("Memory used by the indexer");
-                        ui.label(RichText::new("·").size(theme::SMALL_SIZE).color(p.edge));
-                        ui.label(RichText::new(files).size(theme::SMALL_SIZE).color(p.muted));
+                        status_badge(ui, &format!("{mem} used"), p.muted, p.band, p.edge).on_hover_text("Memory used by the indexer");
+                        status_badge(ui, &files, p.muted, p.band, p.edge);
                     }
                     if self.has_active_search() && (self.total > 0 || !self.hits.is_empty()) {
-                        ui.label(RichText::new("·").size(theme::SMALL_SIZE).color(p.edge));
-                        ui.label(
-                            RichText::new(model::format_ms(self.elapsed_us))
-                                .size(theme::SMALL_SIZE)
-                                .color(p.muted),
-                        )
-                        .on_hover_text("Indexer search time");
+                        status_badge(ui, &model::format_ms(self.elapsed_us), p.muted, p.band, p.edge).on_hover_text("Indexer search time");
                     }
                     if let Some(s) = &self.status {
                         let live = s.volumes.iter().any(|v| v.enabled && v.live);
                         let scanning = matches!(s.state, floki_proto::IndexState::Scanning { .. });
-                        let (dot_col, lbl) = if scanning {
-                            (p.lantern, "Scanning")
-                        } else if live {
-                            (theme::live_green(dark), "Live")
-                        } else {
-                            (p.muted, "Idle")
-                        };
-                        ui.label(RichText::new("·").size(theme::SMALL_SIZE).color(p.edge));
-                        ui.label(RichText::new(lbl).size(theme::SMALL_SIZE).color(dot_col));
-                        let (dr, _) = ui.allocate_exact_size(egui::vec2(7.0, 12.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dr.center(), 3.2, dot_col);
+                        let (dot_col, lbl) = if scanning { (p.lantern, "Scanning") } else if live { (theme::live_green(dark), "Live") } else { (p.muted, "Idle") };
+                        let bg = if live && !scanning { theme::success_soft(dark) } else { p.band };
+                        let br = if live && !scanning { dot_col.gamma_multiply(0.35) } else { p.edge };
+                        egui::Frame::new().fill(bg).stroke(egui::Stroke::new(1.0, br)).corner_radius(egui::CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(7, 2)).show(ui, |ui| {
+                            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let (dr, _) = ui.allocate_exact_size(egui::vec2(7.0, 12.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 3.2, dot_col);
+                                ui.label(RichText::new(lbl).size(11.5).color(dot_col));
+                            });
+                        });
                     }
                 });
             });
@@ -2984,53 +2899,57 @@ impl FlokiApp {
     }
 }
 
-/// Compact quick-filter toggle chip.
-fn filter_chip(
-    ui: &mut egui::Ui,
-    label: &str,
-    active: bool,
-    p: Palette,
-    dark: bool,
-) -> egui::Response {
-    let fill = if active {
-        if dark {
-            p.lantern.gamma_multiply(0.18)
-        } else {
-            p.match_bg
-        }
-    } else {
-        p.raised
-    };
-    let stroke = if active {
-        egui::Stroke::new(1.0, p.lantern)
-    } else {
-        egui::Stroke::new(1.0, p.rule)
-    };
-    let text_color = if active {
-        if dark { p.lantern } else { p.text }
-    } else {
-        p.muted
-    };
-    let rt = if active {
-        RichText::new(label)
-            .size(theme::SMALL_SIZE)
-            .family(theme::semibold())
-            .color(text_color)
-    } else {
-        RichText::new(label)
-            .size(theme::SMALL_SIZE)
-            .color(text_color)
-    };
-    ui.add(
-        egui::Button::new(rt)
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(egui::CornerRadius::same(12))
-            .min_size(egui::vec2(0.0, 22.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+fn status_badge(ui: &mut egui::Ui, text: &str, fg: egui::Color32, fill: egui::Color32, border: egui::Color32) -> egui::Response {
+    egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, border)).corner_radius(egui::CornerRadius::same(2)).inner_margin(egui::Margin::symmetric(7, 2)).show(ui, |ui| { ui.label(RichText::new(text).size(11.5).color(fg)); }).response
 }
 
+fn icon_filter_btn(ui: &mut egui::Ui, label: &str, icon_idx: usize, active: bool, p: Palette, dark: bool) -> egui::Response {
+    let fg = if active { p.lantern } else { p.text.lerp_to_gamma(p.muted, 0.25) };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::new(12.0, if active { theme::semibold() } else { egui::FontFamily::Proportional }), fg);
+    let w = galley.size().x + 34.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
+    let fill = if active { theme::accent_soft(dark) } else if resp.hovered() { p.band } else { p.raised };
+    let stroke = if active { p.lantern } else if resp.hovered() { p.muted } else { p.edge };
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(4), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::same(4), egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), egui::vec2(12.0, 12.0));
+    theme::paint_filter_icon(ui.painter(), icon_rect, icon_idx, if active { p.lantern } else if resp.hovered() { p.text } else { p.muted });
+    ui.painter().galley(egui::pos2(rect.left() + 25.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn modifier_btn(ui: &mut egui::Ui, label: &str, badge: &str, active: bool, p: Palette, dark: bool) -> egui::Response {
+    let fg = if active { p.lantern } else { p.text.lerp_to_gamma(p.muted, 0.25) };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.0), fg);
+    let badge_galley = ui.painter().layout_no_wrap(badge.to_owned(), FontId::monospace(10.5), if active { p.lantern } else { p.muted });
+    let badge_w = badge_galley.size().x + 8.0;
+    let w = galley.size().x + badge_w + 22.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
+    let fill = if active { theme::accent_soft(dark) } else if resp.hovered() { p.band } else { p.raised };
+    let stroke = if active { p.lantern } else if resp.hovered() { p.muted } else { p.edge };
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(4), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::same(4), egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    ui.painter().galley(egui::pos2(rect.left() + 9.0, rect.center().y - galley.size().y * 0.5), galley, fg);
+    let b_rect = egui::Rect::from_min_size(egui::pos2(rect.right() - badge_w - 5.0, rect.center().y - 8.5), egui::vec2(badge_w, 17.0));
+    ui.painter().rect_filled(b_rect, egui::CornerRadius::same(2), p.base.lerp_to_gamma(p.band, 0.5));
+    ui.painter().rect_stroke(b_rect, egui::CornerRadius::same(2), egui::Stroke::new(1.0, p.edge), egui::StrokeKind::Inside);
+    ui.painter().galley(egui::pos2(b_rect.center().x - badge_galley.size().x * 0.5, b_rect.center().y - badge_galley.size().y * 0.5), badge_galley, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn preview_action_btn(ui: &mut egui::Ui, label: &str, icon_idx: usize, p: Palette) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(11.5), p.text);
+    let w = galley.size().x + 30.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 27.0), egui::Sense::click());
+    let fill = if resp.hovered() { p.band } else { p.base.lerp_to_gamma(p.raised, 0.5) };
+    let stroke = if resp.hovered() { p.muted } else { p.edge };
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(4), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::same(4), egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 13.0, rect.center().y), egui::vec2(12.0, 12.0));
+    theme::paint_action_icon(ui.painter(), icon_rect, icon_idx, if resp.hovered() { p.text } else { p.muted });
+    ui.painter().galley(egui::pos2(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5), galley, p.text);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
 /// Settings section title with breathing room above it.
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(14.0);
@@ -3367,7 +3286,7 @@ impl eframe::App for FlokiApp {
             } else if i.consume_key(Modifiers::NONE, Key::Escape) {
                 esc = true;
             } else if i.consume_key(Modifiers::NONE, Key::F2)
-                || i.consume_key(Modifiers::CTRL, Key::L)
+                || i.consume_key(Modifiers::CTRL, Key::L) || i.consume_key(Modifiers::CTRL, Key::K)
             {
                 focus_box = true;
             } else if i.consume_key(Modifiers::SHIFT, Key::F10) {
