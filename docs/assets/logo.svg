@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Floki logo">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#5C9EFF"/>
+      <stop offset="100%" stop-color="#2652C4"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded square tile -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5"/>
+
+  <!-- Three file-name rows inside the lens -->
+  <rect x="33" y="41" width="38" height="5.5" rx="2.75" fill="#FFFFFF" fill-opacity="0.65"/>
+  <rect x="33" y="52" width="44" height="5.5" rx="2.75" fill="#F2B94B"/>
+  <rect x="33" y="63" width="30" height="5.5" rx="2.75" fill="#FFFFFF" fill-opacity="0.65"/>
+
+  <!-- Magnifying glass lens & handle -->
+  <circle cx="56" cy="54" r="30" fill="url(#glass)" stroke="#FFFFFF" stroke-width="8.5"/>
+  <line x1="78" y1="76" x2="100" y2="98" stroke="#FFFFFF" stroke-width="10.5" stroke-linecap="round"/>
+</svg>

@@ -89,7 +89,7 @@ impl Node {
     #[must_use]
     pub fn uses_path(&self) -> bool {
         match self {
-            Node::Term(t) => matches!(t.kind, TermKind::Path(_)),
+            Node::Term(t) => matches!(t.kind, TermKind::Path(_) | TermKind::Parent(_)),
             Node::And(v) | Node::Or(v) => v.iter().any(Node::uses_path),
             Node::Not(n) => n.uses_path(),
             Node::MatchAll => false,

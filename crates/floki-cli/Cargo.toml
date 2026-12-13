@@ -12,7 +12,6 @@ name = "flk"
 path = "src/main.rs"
 
 [dependencies]
-anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true
 interprocess.workspace = true

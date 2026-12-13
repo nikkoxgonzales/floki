@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use floki_core::{Index, Query};
 use floki_proto::IndexState;
@@ -26,10 +26,11 @@ pub fn is_shutdown(shared: &Shared) -> bool {
     SHUTDOWN.load(Ordering::Relaxed) || shared.shutdown.load(Ordering::Relaxed)
 }
 
-/// Flag shutdown on both the global latch and `shared`.
+/// Flag shutdown on both the global latch and `shared`, cancel any
+/// in-flight volume I/O via `CancelIoEx`, and wake sleeping daemon threads.
 pub fn request_shutdown(shared: &Shared) {
-    SHUTDOWN.store(true, Ordering::Relaxed);
-    shared.shutdown.store(true, Ordering::Relaxed);
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    shared.notify_shutdown();
 }
 
 /// One-shot claim for the shutdown save: the first caller wins and is the
@@ -127,6 +128,12 @@ pub struct Shared {
     pub search_in_flight: Mutex<usize>,
     /// Signalled whenever a search slot frees up.
     pub search_slot_cv: Condvar,
+    /// Cancellation token shared with every open [`floki_ntfs::VolumeHandle`].
+    pub cancel: floki_ntfs::CancelToken,
+    /// Condvar pair woken on shutdown so background loops wake immediately
+    /// instead of sleeping out multi-second intervals.
+    shutdown_lock: Mutex<()>,
+    shutdown_cv: Condvar,
 }
 
 impl Shared {
@@ -152,7 +159,32 @@ impl Shared {
             scan_lock: Mutex::new(()),
             search_in_flight: Mutex::new(0),
             search_slot_cv: Condvar::new(),
+            cancel: floki_ntfs::CancelToken::new(),
+            shutdown_lock: Mutex::new(()),
+            shutdown_cv: Condvar::new(),
         }
+    }
+
+    /// Trigger local shutdown, cancel all active volume handles, and wake
+    /// every thread sleeping in [`Shared::sleep_or_shutdown`]. Idempotent.
+    pub fn notify_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
+        let _g = self.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.shutdown_cv.notify_all();
+    }
+
+    /// Sleep for up to `dur`, waking immediately if shutdown is requested.
+    /// Returns `true` when shutdown was signalled.
+    pub fn sleep_or_shutdown(&self, dur: Duration) -> bool {
+        if is_shutdown(self) {
+            return true;
+        }
+        let guard = self.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .shutdown_cv
+            .wait_timeout_while(guard, dur, |_| !is_shutdown(self));
+        is_shutdown(self)
     }
 
     /// Volume index for `letter`, or `None` when not indexed.
@@ -299,5 +331,26 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("3rd search stuck after a slot released");
         drop(second);
+    }
+
+    #[test]
+    fn notify_shutdown_cancels_io_token_and_wakes_sleepers_immediately() {
+        let shared = std::sync::Arc::new(test_shared());
+        assert!(!shared.cancel.is_cancelled());
+        let worker = std::sync::Arc::clone(&shared);
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let woke = worker.sleep_or_shutdown(Duration::from_secs(30));
+            tx.send(woke).expect("send wake result");
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        shared.notify_shutdown();
+        assert!(shared.cancel.is_cancelled());
+        let woke = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sleeper should wake promptly");
+        assert!(woke);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

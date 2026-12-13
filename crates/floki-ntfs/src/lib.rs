@@ -20,7 +20,7 @@ pub mod volume;
 pub mod volumes;
 
 pub use stat::{file_meta, FileMeta};
-pub use volume::{map_win32_error, JournalInfo, RawRecord, UsnEvent, VolumeHandle};
+pub use volume::{map_win32_error, CancelToken, JournalInfo, RawRecord, UsnEvent, VolumeHandle};
 pub use volumes::{is_elevated, list_indexable_volumes, volume_fs};
 
 /// File systems Floki indexes.
@@ -107,6 +107,9 @@ pub enum NtfsError {
     /// and cannot name the version, so a dedicated variant is used instead.
     #[error("unsupported USN record major version {0}; only V2 (NTFS) and V3 (ReFS) are read")]
     UnsupportedRecordVersion(u16),
+    /// The volume I/O was cancelled via [`CancelToken`].
+    #[error("volume I/O cancelled")]
+    Cancelled,
     /// Any other Win32 error; holds the `GetLastError()` code.
     #[error("Win32 I/O error (code {0})")]
     Io(u32),

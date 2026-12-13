@@ -77,23 +77,6 @@ pub fn join_path(dir: &str, name: &str) -> String {
     }
 }
 
-/// Add a path filter to a query without pretending it is a separate index scope.
-/// Empty paths leave the query unchanged; existing query text is preserved.
-#[must_use]
-#[allow(dead_code)]
-pub fn with_path_filter(path: &str, query: &str) -> String {
-    let path = path.trim();
-    let query = query.trim();
-    if path.is_empty() {
-        return query.to_owned();
-    }
-    if query.is_empty() {
-        format!("path:{path}")
-    } else {
-        format!("path:{path} {query}")
-    }
-}
-
 /// Whether the global Ctrl+C (copy selected result's path) may fire.
 ///
 /// Returns `false` when the search box owns the key: focused with a non-empty
@@ -630,15 +613,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn path_filter_preserves_query_text() {
-        assert_eq!(
-            with_path_filter(r"C:\Users\Ada", "report"),
-            r"path:C:\Users\Ada report"
-        );
-        assert_eq!(with_path_filter(r"D:\Archive", ""), r"path:D:\Archive");
-        assert_eq!(with_path_filter("", " report "), "report");
-    }
 
     #[test]
     fn match_count_text_handles_one_and_many() {

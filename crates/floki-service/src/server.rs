@@ -213,8 +213,13 @@ pub fn serve(shared: &Arc<Shared>) -> anyhow::Result<()> {
 /// the connection, sees the flag, and exits without serving it.
 fn shutdown_watcher(shared: &Arc<Shared>) {
     while !is_shutdown(shared) {
-        std::thread::sleep(Duration::from_millis(50));
+        if shared.sleep_or_shutdown(Duration::from_millis(50)) {
+            break;
+        }
     }
+    // Ensure Ctrl-C / Ctrl-Close (which only sets the global atomic in the
+    // console handler) also cancels active volume handles and wakes sleepers.
+    shared.notify_shutdown();
     // Best-effort, bounded: if the listener is already gone there is nothing
     // to unblock.
     for _ in 0..100 {
@@ -271,13 +276,12 @@ fn handle_client(shared: &Arc<Shared>, stream: Stream) {
             break;
         }
         if action == Action::Shutdown {
-            // Reply first, then save the index and exit the process. The
-            // save is single-winner (`try_claim_shutdown_save`): the main
-            // thread runs the same join + save after `serve()` returns, so
-            // whichever claims it first owns it; a loser returns here and
-            // the loop exits on the shutdown flag. Never reached in tests
-            // (no Shutdown is sent there).
-            crate::daemon::shutdown_save_and_exit(shared, 0);
+            // Reply first, then signal cooperative shutdown and exit this
+            // client thread cleanly. `shutdown_watcher` unblocks `serve()`,
+            // and the main thread joins all background threads (with every
+            // `VolumeHandle` cancelled + closed) before saving and exiting.
+            crate::state::request_shutdown(shared);
+            break;
         }
     }
     if !seen.is_empty() {
@@ -866,6 +870,7 @@ fn parent_fallback(index: &floki_core::Index, id: floki_core::EntryId) -> String
     let full = index.path(id);
     match full.rfind('\\') {
         Some(0) | None => full,
+        Some(i) if full[..i].ends_with(':') => format!("{}\\", &full[..i]),
         Some(i) => full[..i].to_owned(),
     }
 }

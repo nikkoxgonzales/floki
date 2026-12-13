@@ -124,18 +124,44 @@ pub fn open_with(path: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Reveal a path in Explorer (`explorer.exe /select,<path>`).
+/// Reveal a path in Explorer via `SHOpenFolderAndSelectItems`.
+///
+/// Uses the shell PIDL API instead of `explorer.exe /select,<path>`:
+/// `Command::arg` quotes `/select,<path>` as a single token whenever the path
+/// contains spaces (causing Explorer to ignore `/select,` and open Home), and
+/// Explorer's CLI parser also splits on commas. Requires COM on the calling
+/// thread; call [`ensure_com_initialized`] once at startup.
 #[cfg(windows)]
 pub fn open_containing_folder(path: &str) -> io::Result<()> {
-    use std::process::Command;
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
 
-    // Launch only: waiting blocks the window, and explorer.exe exits 1 even
-    // after a successful `/select`, so its status says nothing.
-    Command::new("explorer.exe")
-        .arg(format!("/select,{path}"))
-        .spawn()
-        .map_err(|e| io::Error::other(format!("failed to launch explorer: {e}")))?;
+    let wide = to_wide(&normalize_shell_path(path));
+    // SAFETY: `wide` is NUL-terminated for the duration of the call; `pidl`
+    // is freed with `ILFree` on every exit path.
+    unsafe {
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        if pidl.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("path not found: {path}"),
+            ));
+        }
+        let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+        ILFree(pidl);
+        if hr < 0 {
+            return Err(io::Error::other(format!(
+                "SHOpenFolderAndSelectItems failed (HRESULT 0x{:08X})",
+                hr as u32
+            )));
+        }
+    }
     Ok(())
+}
+
+/// Normalize forward slashes to backslashes for Win32 shell PIDL parsing.
+#[cfg(any(windows, test))]
+fn normalize_shell_path(path: &str) -> String {
+    path.replace('/', "\\")
 }
 
 /// Relaunch a program elevated (`ShellExecuteW` verb `runas` triggers UAC).
@@ -464,6 +490,25 @@ mod tests {
         assert!(!super::uac_declined(&std::io::Error::other("x")));
     }
 
+    #[test]
+    fn shell_path_normalizes_separators() {
+        assert_eq!(
+            super::normalize_shell_path("D:/My Folder/sub,1/file.txt"),
+            r"D:\My Folder\sub,1\file.txt"
+        );
+        assert_eq!(
+            super::normalize_shell_path(r"D:\My Folder\file.txt"),
+            r"D:\My Folder\file.txt"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn reveal_missing_path_returns_not_found() {
+        let err = super::open_containing_folder(r"Z:\__floki_nonexistent_path_12345__\no.txt")
+            .expect_err("missing path must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
     #[test]
     #[cfg(windows)]
     fn wide_strings_are_nul_terminated() {

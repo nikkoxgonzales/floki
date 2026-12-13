@@ -12,12 +12,12 @@
 //!
 //! Sort note: `NameAsc`/`NameDesc` run in two phases. Phase 1 scans `entries`
 //! sequentially (cache-friendly, rayon `par_chunks`), counting `total` and
-//! collecting the global first [`MID_CAP`] ids (atomic-gated, bounded).
+//! collecting the global first [`PHASE1_CAP`] ids (atomic-gated, bounded).
 //! Totals up to [`PHASE1_CAP`] go straight to fold-keys + windowed page
 //! (`select_nth` + window sort = the exact full-sort page). Totals up to
-//! `MID_CAP` probe the phase-2 merge walk with a small budget and fall back
+//! `PHASE1_CAP` probe the phase-2 merge walk with a small budget and fall back
 //! to the window reusing phase 1's complete collection (no rescan); beyond
-//! `MID_CAP` the merge walk (or its budget bail with a rescan) takes over.
+//! `PHASE1_CAP` the merge walk (or its budget bail with a rescan) takes over.
 //! Phase 2 merge-walks the sorted `by_name` snapshot with the sorted
 //! `pending` list (two-pointer merge on `(fold(name), id)`, reversed for
 //! `Desc`), stopping after `offset + max_results` hits — expected cost
@@ -347,15 +347,20 @@ fn replay_path_bits(index: &Index, seg: &RequiredLit, cap: usize) -> Option<(u64
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .lookup(&key, index.entries.len())?;
-    let mut total = 0u64;
-    let mut hits = Vec::new();
-    for (wi, &w) in bits.iter().enumerate() {
-        total += w.count_ones() as u64;
-        let mut word = w;
-        while word != 0 && hits.len() < cap {
-            let b = word.trailing_zeros();
-            hits.push((wi * 64 + b as usize) as EntryId);
-            word &= word - 1;
+    let total: u64 = bits.iter().map(|&w| w.count_ones() as u64).sum();
+    let take = (total as usize).min(cap);
+    let mut hits = Vec::with_capacity(take);
+    if take > 0 {
+        'outer: for (wi, &w) in bits.iter().enumerate() {
+            let mut word = w;
+            while word != 0 {
+                let b = word.trailing_zeros();
+                hits.push((wi * 64 + b as usize) as EntryId);
+                if hits.len() == take {
+                    break 'outer;
+                }
+                word &= word - 1;
+            }
         }
     }
     Some((total, hits))
@@ -510,6 +515,17 @@ pub fn search_paged(
     match opts.sort {
         Sort::NameAsc | Sort::NameDesc => {
             let desc = opts.sort == Sort::NameDesc;
+            // Single-pass parallel top-K for arena-routed queries on shallow
+            // pages: produces exact total + exact page in one sweep without
+            // needing `by_name` or a second pass when total > PHASE1_CAP.
+            if prev.is_none()
+                && max != usize::MAX
+                && offset.saturating_add(max) <= TOPK_BOUND
+            {
+                if let ScanRoute::Arena(p) = scan_route(index, &matcher) {
+                    return scan_arena_topk(index, &p, &matcher, offset, max, desc);
+                }
+            }
             // No usable global order without a full pass: explicit `prev`
             // sets, scan-dirty `by_name` (unsorted push tail), unlimited
             // pages, and very deep pages all go through collect+sort.
@@ -531,23 +547,23 @@ pub fn search_paged(
             // below page without re-reading names cold.
             let (total, first, parts) = match scan_route(index, &matcher) {
                 ScanRoute::Arena(p) => {
-                    let (t, h, fp) = scan_arena(index, &p, &matcher, MID_CAP, false);
+                    let (t, h, fp) = scan_arena(index, &p, &matcher, PHASE1_CAP, false);
                     (t, h, Some(fp))
                 }
                 // Whole-name totals are tiny; refold below costs nothing.
                 ScanRoute::Whole(needle, cs) => {
-                    let (t, h, _) = whole_lookup(index, needle, cs, MID_CAP, true);
+                    let (t, h, _) = whole_lookup(index, needle, cs, PHASE1_CAP, true);
                     (t, h, None)
                 }
                 ScanRoute::Or => {
-                    let (t, h, fp) = scan_or_union(index, &matcher, MID_CAP, false);
+                    let (t, h, fp) = scan_or_union(index, &matcher, PHASE1_CAP, false);
                     (t, h, fp)
                 }
                 // Whole-name equality resolves inside `scan_entries` (no
                 // scan when fresh); its totals are tiny, so the refold
                 // below costs nothing.
                 ScanRoute::Generic => {
-                    let (t, h) = scan_entries(index, &matcher, MID_CAP);
+                    let (t, h) = scan_entries(index, &matcher, PHASE1_CAP);
                     (t, h, None)
                 }
             };
@@ -564,22 +580,6 @@ pub fn search_paged(
             if total <= PHASE1_CAP as u64 {
                 // `first` holds every match: order only the requested window.
                 page_fallback(index, &first, parts.take())
-            } else if total <= MID_CAP as u64 {
-                // `first` is already complete (collection stops only past
-                // the cap): probe the merge walk with a small budget,
-                // fall back to the window without rescanning.
-                match search_name_merge(
-                    index,
-                    &matcher,
-                    total,
-                    offset,
-                    max,
-                    desc,
-                    MERGE_PROBE_BUDGET,
-                ) {
-                    Some(page) => page,
-                    None => page_fallback(index, &first, parts.take()),
-                }
             } else if let Some(page) =
                 search_name_merge(index, &matcher, total, offset, max, desc, MERGE_STEP_BUDGET)
             {
@@ -774,28 +774,11 @@ const FOLD_CHUNK: usize = 1_024;
 /// Sized to cover common queries without ever sorting large sets.
 const PHASE1_CAP: usize = 32_768;
 
-/// Mid-band ceiling: totals in `(PHASE1_CAP, MID_CAP]` probe the merge walk
-/// first and fall back to fold-keys + windowed page on budget exhaustion —
-/// reusing phase 1's already-complete collection, never rescanning. Clustered
-/// matches in this band defeat the walk (near-full random-order pass) while
-/// uniform ones finish in hundreds of steps, so probing picks the cheaper
-/// path per query automatically. Sized to cover the live 200k–500k class
-/// (e.g. 387k-hit substring queries) without a broad rescan: phase 1 holds
-/// up to ~2 MB of ids plus fused keys transiently. Beyond it the merge walk
-/// (or its budget bail with a rescan) takes over.
-const MID_CAP: usize = 500_000;
-
 /// Merge-walk step budget (matcher evaluations) for huge totals: clustered
 /// matches can turn the walk into a full random-order pass, so on exhaustion
 /// the search bails to collect+window instead. Uniform broad queries finish
 /// in hundreds of steps and never notice.
 const MERGE_STEP_BUDGET: usize = 50_000;
-
-/// Probe budget for the mid band (`(PHASE1_CAP, MID_CAP]` totals): uniform
-/// queries in the band finish in hundreds of steps; clustered ones bail fast
-/// onto the exact window path (which reuses phase 1's complete collection).
-/// Deep pages in the band false-bail into the same exact window path.
-const MERGE_PROBE_BUDGET: usize = 10_000;
 
 /// Zero-hit abort floor inside the merge walk: with no match at all and too
 /// few steps left to fill the page even at a 100% hit rate from there, the
@@ -1091,8 +1074,8 @@ fn scan_entries(index: &Index, matcher: &Matcher, cap: usize) -> (u64, Vec<Entry
                     None => name_str(name) == raw,
                 })
             }
-            Matcher::Ext(list) => {
-                scan_loop(index, cap, &move |_, _, _, name, _| ext_match(name, list))
+            Matcher::Ext(set) => {
+                scan_loop(index, cap, &move |_, _, _, name, _| set.matches(name))
             }
             Matcher::GlobFast {
                 shape,
@@ -1185,9 +1168,6 @@ struct ArenaPlan {
 }
 
 /// TEMP-MEASURE chunk census counters (counts only, no names).
-static ARENA_SWEPT: AtomicU64 = AtomicU64::new(0);
-static ARENA_FALLBACK: AtomicU64 = AtomicU64::new(0);
-static ARENA_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static OR_SWEPT: AtomicU64 = AtomicU64::new(0);
 static OR_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static OR_SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -1347,10 +1327,16 @@ impl ArenaPlan {
                     p.substr = false;
                     p
                 }),
+            Matcher::Ext(set) if set.raw.len() == 1 && set.raw[0].is_ascii() && !set.raw[0].is_empty() => {
+                let mut dot_ext = Vec::with_capacity(set.raw[0].len() + 1);
+                dot_ext.push(b'.');
+                dot_ext.extend_from_slice(set.raw[0].as_bytes());
+                Self::lit(&dot_ext, true, true, false)
+            }
+            Matcher::Ext(_) => None,
             Matcher::True
             | Matcher::Or(_)
             | Matcher::Not(_)
-            | Matcher::Ext(_)
             | Matcher::PathSub { .. }
             | Matcher::Parent { .. }
             | Matcher::IsDir
@@ -1366,17 +1352,42 @@ fn resolve_folder(index: &Index, path: &str) -> Option<(u8, u64)> {
     let b = path.as_bytes();
     if b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
         let letter = (b[0] as char).to_ascii_uppercase();
-        let vol = index.volumes.iter().position(|v| v.letter == letter)?;
+        let vol = index
+            .volumes
+            .iter()
+            .position(|v| v.letter == letter && v.enabled)?;
         return Some((vol as u8, index.volumes[vol].root_frn));
     }
     let name = path.rsplit('\\').next()?;
-    let (_, ids, _) = whole_lookup(index, fold(name).as_bytes(), false, usize::MAX, true);
-    ids.into_iter().find_map(|id| {
-        let e = index.entries.get(id as usize)?;
-        let vol = *index.entry_vol.get(id as usize)?;
-        (e.is_dir() && !e.is_tombstone() && eq_insensitive(&index.path(id), path, &fold(path)))
+    let folded_name = fold(name);
+    let folded_path = fold(path);
+    if index.by_name_is_fresh() {
+        let (_, ids, _) = whole_lookup(index, folded_name.as_bytes(), false, usize::MAX, true);
+        ids.into_iter().find_map(|id| {
+            let e = index.entries.get(id as usize)?;
+            let vol = *index.entry_vol.get(id as usize)?;
+            (e.is_dir()
+                && !e.is_tombstone()
+                && eq_insensitive(&index.path(id), path, &folded_path))
             .then_some((vol, e.frn))
-    })
+        })
+    } else {
+        index.entries.iter().enumerate().find_map(|(i, e)| {
+            if !e.is_dir() || e.is_tombstone() {
+                return None;
+            }
+            let id = i as EntryId;
+            if !vol_enabled(index, id) {
+                return None;
+            }
+            let nb = index.names.get_bytes(e.name_off, e.name_len)?;
+            if !eq_insensitive(name_str(nb), name, &folded_name) {
+                return None;
+            }
+            let vol = *index.entry_vol.get(i)?;
+            eq_insensitive(&index.path(id), path, &folded_path).then_some((vol, e.frn))
+        })
+    }
 }
 
 /// Aggregate block presence mask over a chunk's byte range (OR of the
@@ -1929,16 +1940,6 @@ fn scan_or_fused(
     } else {
         None
     };
-    // TEMP-MEASURE: census print (counts only).
-    if std::env::var_os("FLOKI_CENSUS").is_some() {
-        use std::sync::atomic::Ordering as Ord;
-        eprintln!(
-            "orcensus swept={} fallback={} skipped={}",
-            OR_SWEPT.swap(0, Ord::Relaxed),
-            OR_FALLBACK.swap(0, Ord::Relaxed),
-            OR_SKIPPED.swap(0, Ord::Relaxed)
-        );
-    }
     (total, hits, parts)
 }
 
@@ -2153,12 +2154,124 @@ fn fold_accept(
 /// except when `cap == 0` (the count path needs no page). When `need_hits`
 /// is false, ids are counted (and folded) but not collected: the fused page
 /// path orders from keys alone and never reads the hit list.
+/// Upper bound on `offset + max` for single-pass parallel top-K arena paging.
+const TOPK_BOUND: usize = 1024;
+
+#[inline]
+fn cmp_entry_name(index: &Index, a: EntryId, b: EntryId, desc: bool) -> std::cmp::Ordering {
+    let na = index.name_bytes_of(&index.entries[a as usize]);
+    let nb = index.name_bytes_of(&index.entries[b as usize]);
+    let ord = crate::fold::cmp_folded_bytes(na, nb).then_with(|| a.cmp(&b));
+    if desc {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+/// Bounded binary max-heap keeping the `k` best `EntryId`s under `cmp_entry_name`.
+/// Worst retained element sits at `items[0]` once `items.len() == k`, so rejecting
+/// a worse candidate is a single comparison with zero allocations.
+struct TopK {
+    k: usize,
+    desc: bool,
+    items: Vec<EntryId>,
+}
+
+impl TopK {
+    fn new(k: usize, desc: bool) -> Self {
+        Self {
+            k,
+            desc,
+            items: Vec::with_capacity(k.min(256)),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, index: &Index, id: EntryId) {
+        if self.k == 0 {
+            return;
+        }
+        if self.items.len() < self.k {
+            self.items.push(id);
+            if self.items.len() == self.k {
+                for i in (0..self.k / 2).rev() {
+                    self.sift_down(index, i);
+                }
+            }
+        } else if cmp_entry_name(index, id, self.items[0], self.desc) == std::cmp::Ordering::Less {
+            self.items[0] = id;
+            self.sift_down(index, 0);
+        }
+    }
+
+    #[inline]
+    fn sift_down(&mut self, index: &Index, mut i: usize) {
+        let n = self.items.len();
+        loop {
+            let left = 2 * i + 1;
+            if left >= n {
+                break;
+            }
+            let right = left + 1;
+            let mut worst = i;
+            if cmp_entry_name(index, self.items[left], self.items[worst], self.desc)
+                == std::cmp::Ordering::Greater
+            {
+                worst = left;
+            }
+            if right < n
+                && cmp_entry_name(index, self.items[right], self.items[worst], self.desc)
+                    == std::cmp::Ordering::Greater
+            {
+                worst = right;
+            }
+            if worst == i {
+                break;
+            }
+            self.items.swap(i, worst);
+            i = worst;
+        }
+    }
+}
+
 fn scan_arena(
     index: &Index,
     plan: &ArenaPlan,
     matcher: &Matcher,
     cap: usize,
     need_hits: bool,
+) -> (u64, Vec<EntryId>, FoldParts) {
+    scan_arena_inner(index, plan, matcher, cap, need_hits, None)
+}
+
+fn scan_arena_topk(
+    index: &Index,
+    plan: &ArenaPlan,
+    matcher: &Matcher,
+    offset: usize,
+    max: usize,
+    desc: bool,
+) -> SearchResult {
+    let need = offset.saturating_add(max);
+    let (total, mut ids, _) = scan_arena_inner(index, plan, matcher, 0, false, Some((need, desc)));
+    ids.sort_unstable_by(|&a, &b| cmp_entry_name(index, a, b, desc));
+    let hits = ids
+        .into_iter()
+        .skip(offset)
+        .take(max)
+        .map(|id| Hit { id, vol: index.volume_of(id).unwrap_or(0) })
+        .collect();
+    SearchResult { hits, total }
+}
+
+fn scan_arena_inner(
+    index: &Index,
+    plan: &ArenaPlan,
+    matcher: &Matcher,
+    cap: usize,
+    need_hits: bool,
+    topk_spec: Option<(usize, bool)>,
 ) -> (u64, Vec<EntryId>, FoldParts) {
     let prefix = (index.arena_prefix_len as usize).min(index.entries.len());
     let arena = index.names.as_bytes();
@@ -2176,7 +2289,7 @@ fn scan_arena(
     let chunks = arena_chunks(index, prefix, total_bytes);
     let finder = memmem::Finder::new(&plan.bytes);
     let collected = AtomicU64::new(0);
-    let fold = cap > 0;
+    let fold = cap > 0 && topk_spec.is_none();
     let partial: Vec<ChunkScan> = search_pool().install(|| {
         chunks
             .into_par_iter()
@@ -2196,6 +2309,7 @@ fn scan_arena(
                 let mut pcx = PathCtx::new();
                 let mut buf = Vec::new();
                 let mut keys = Vec::new();
+                let mut topk = topk_spec.map(|(k, desc)| TopK::new(k, desc));
                 // Per-chunk scratch for the fused page path.
                 let bytes = &arena[chunk.b_start..chunk.b_end];
                 // Block presence aggregate over the chunk's 64 KiB
@@ -2227,17 +2341,6 @@ fn scan_arena(
                     keys.reserve(128);
                 }
                 let ascii_clean = covered && agg[2] == 0 && agg[3] == 0;
-                // TEMP-MEASURE: sweep vs fallback chunk census.
-                if std::env::var_os("FLOKI_CENSUS").is_some() {
-                    use std::sync::atomic::Ordering as Ord;
-                    if covered && !first_present {
-                        ARENA_SKIPPED.fetch_add(1, Ord::Relaxed);
-                    } else if plan.ci && !ascii_clean {
-                        ARENA_FALLBACK.fetch_add(1, Ord::Relaxed);
-                    } else {
-                        ARENA_SWEPT.fetch_add(1, Ord::Relaxed);
-                    }
-                }
                 if plan.ci && !ascii_clean {
                     // Non-ASCII chunk: per-entry evaluation (exact).
                     for id in chunk.id_start..chunk.id_end {
@@ -2245,6 +2348,8 @@ fn scan_arena(
                             acc.accept(id);
                             if acc.folding {
                                 fold_accept(index, id, &mut buf, &mut keys, ci);
+                            } else if let Some(tk) = topk.as_mut() {
+                                tk.push(index, id);
                             }
                         }
                     }
@@ -2319,6 +2424,8 @@ fn scan_arena(
                             }
                             if acc.folding {
                                 fold_accept(index, id, &mut buf, &mut keys, ci);
+                            } else if let Some(tk) = topk.as_mut() {
+                                tk.push(index, id);
                             }
                         }
                     } else {
@@ -2363,29 +2470,35 @@ fn scan_arena(
                             }
                             if acc.folding {
                                 fold_accept(index, id, &mut buf, &mut keys, ci);
+                            } else if let Some(tk) = topk.as_mut() {
+                                tk.push(index, id);
                             }
                         }
                     }
                 }
                 acc.flush();
-                (acc.count, acc.hits, buf, keys)
+                (acc.count, topk.map_or(acc.hits, |t| t.items), buf, keys)
             })
             .collect()
     });
     let mut total: u64 = partial.iter().map(|(c, _, _, _)| *c).sum();
     let mut hits = Vec::new();
-    let mut bufs = Vec::with_capacity(partial.len() + 1);
-    let mut chunk_keys = Vec::with_capacity(partial.len() + 1);
+    let mut merged_topk = topk_spec.map(|(k, desc)| TopK::new(k, desc));
+    let mut bufs = Vec::with_capacity(if fold { partial.len() + 1 } else { 0 });
+    let mut chunk_keys = Vec::with_capacity(if fold { partial.len() + 1 } else { 0 });
     for (_, h, b, ks) in partial.into_iter() {
-        if need_hits && hits.len() < cap {
+        if let Some(tk) = merged_topk.as_mut() {
+            for id in h {
+                tk.push(index, id);
+            }
+        } else if need_hits && hits.len() < cap {
             let room = cap - hits.len();
             hits.extend(h.iter().take(room).copied());
         }
-        // Keys only stay complete while collection does (`total <= cap` —
-        // the only regime the fused page consumes); the debug assert in
-        // `page_from_parts` guards the contract.
-        bufs.push(b);
-        chunk_keys.push(ks);
+        if fold {
+            bufs.push(b);
+            chunk_keys.push(ks);
+        }
     }
     // Tail: ids past the monotonic prefix (normally none) in scan order, so
     // the combined list stays the global first-`cap`.
@@ -2398,7 +2511,9 @@ fn scan_arena(
             let id = i as EntryId;
             if eval_hit(index, matcher, id, &mut pcx) {
                 total += 1;
-                if need_hits && hits.len() < cap {
+                if let Some(tk) = merged_topk.as_mut() {
+                    tk.push(index, id);
+                } else if need_hits && hits.len() < cap {
                     hits.push(id);
                 }
                 if fold {
@@ -2406,18 +2521,13 @@ fn scan_arena(
                 }
             }
         }
-        bufs.push(tail_buf);
-        chunk_keys.push(tail_keys);
+        if fold {
+            bufs.push(tail_buf);
+            chunk_keys.push(tail_keys);
+        }
     }
-    // TEMP-MEASURE: census print (counts only).
-    if std::env::var_os("FLOKI_CENSUS").is_some() {
-        use std::sync::atomic::Ordering as Ord;
-        eprintln!(
-            "census swept={} fallback={} skipped={}",
-            ARENA_SWEPT.swap(0, Ord::Relaxed),
-            ARENA_FALLBACK.swap(0, Ord::Relaxed),
-            ARENA_SKIPPED.swap(0, Ord::Relaxed)
-        );
+    if let Some(tk) = merged_topk {
+        hits = tk.items;
     }
     (total, hits, FoldParts { bufs, chunk_keys })
 }
@@ -2648,69 +2758,113 @@ fn search_name_merge(
     };
     let mut i = 0usize;
     let mut j = 0usize;
-    // Cached head keys; recomputed only when their cursor advances, so each
-    // list element is folded O(1) times over the whole walk.
-    let mut key_a: Option<(EntryId, String)> = None;
-    let mut key_b: Option<(EntryId, String)> = None;
+    let name_bytes = |id: EntryId| -> &[u8] {
+        index
+            .entries
+            .get(id as usize)
+            .and_then(|e| index.names.get_bytes(e.name_off, e.name_len))
+            .unwrap_or(b"")
+    };
+    // Optional O(1) bitset hit-check for cached single-segment `path:` queries.
+    let cached_path_bits: Option<std::sync::Arc<Vec<u64>>> = match matcher {
+        Matcher::PathSub {
+            has_separator: false,
+            segs,
+            ..
+        } if segs.len() == 1 => {
+            let seg = &segs[0];
+            let key = PathVerdictKey {
+                seg: seg.bytes.clone(),
+                folded: seg.folded,
+                mutation: index.mutation,
+                len: index.entries.len(),
+            };
+            index
+                .path_verdicts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lookup(&key, index.entries.len())
+        }
+        _ => None,
+    };
+    // Zero-allocation head slices; compared directly via `cmp_folded_bytes`.
+    let mut key_a: Option<(EntryId, &[u8])> = None;
+    let mut key_b: Option<(EntryId, &[u8])> = None;
     let mut hits = Vec::new();
     let mut seen = 0usize;
     let mut steps = 0usize;
-    // Zero-hit trip point for this walk: past it, the page cannot fill even
-    // at a 100% hit rate from there (`budget - need`), so bail to the exact
-    // window fallback — floored so pages deeper than the budget still bail
-    // early instead of burning the whole budget.
     let zero_abort = budget.saturating_sub(need).max(MERGE_ZERO_HIT_ABORT);
-    // One sibling cache for the whole walk (name-ordered, so it rarely hits
-    // — the shared chain memo does the heavy lifting here).
     let mut pcx = PathCtx::new();
+    let has_pending = !pending.is_empty();
     loop {
-        if key_a.is_none() {
+        let id = if !has_pending {
             while i < by_name.len() && is_dead(at(by_name, i)) {
                 i += 1;
             }
-            if i < by_name.len() {
-                let id = at(by_name, i);
-                key_a = Some((id, fold(index.name(id).unwrap_or(""))));
+            if i >= by_name.len() {
+                break;
             }
-        }
-        if key_b.is_none() {
-            while j < pending.len() && is_dead(at(pending, j)) {
-                j += 1;
+            if steps >= budget || (steps >= zero_abort && seen == 0) {
+                return None;
             }
-            if j < pending.len() {
-                let id = at(pending, j);
-                key_b = Some((id, fold(index.name(id).unwrap_or(""))));
-            }
-        }
-        let take_a = match (&key_a, &key_b) {
-            (None, None) => break,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (Some((ida, fa)), Some((idb, fb))) => {
-                if desc {
-                    (fa, ida) >= (fb, idb)
-                } else {
-                    (fa, ida) <= (fb, idb)
-                }
-            }
-        };
-        if steps >= budget {
-            return None;
-        }
-        if steps >= zero_abort && seen == 0 {
-            return None;
-        }
-        steps += 1;
-        let id = if take_a {
-            let (id, _) = key_a.take().expect("head cached");
+            steps += 1;
+            let id = at(by_name, i);
             i += 1;
             id
         } else {
-            let (id, _) = key_b.take().expect("head cached");
-            j += 1;
-            id
+            if key_a.is_none() {
+                while i < by_name.len() && is_dead(at(by_name, i)) {
+                    i += 1;
+                }
+                if i < by_name.len() {
+                    let id = at(by_name, i);
+                    key_a = Some((id, name_bytes(id)));
+                }
+            }
+            if key_b.is_none() {
+                while j < pending.len() && is_dead(at(pending, j)) {
+                    j += 1;
+                }
+                if j < pending.len() {
+                    let id = at(pending, j);
+                    key_b = Some((id, name_bytes(id)));
+                }
+            }
+            let take_a = match (key_a, key_b) {
+                (None, None) => break,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (Some((ida, na)), Some((idb, nb))) => {
+                    let ord = cmp_folded_bytes(na, nb).then_with(|| ida.cmp(&idb));
+                    if desc {
+                        ord != std::cmp::Ordering::Less
+                    } else {
+                        ord != std::cmp::Ordering::Greater
+                    }
+                }
+            };
+            if steps >= budget || (steps >= zero_abort && seen == 0) {
+                return None;
+            }
+            steps += 1;
+            if take_a {
+                let (id, _) = key_a.take().expect("head cached");
+                i += 1;
+                id
+            } else {
+                let (id, _) = key_b.take().expect("head cached");
+                j += 1;
+                id
+            }
         };
-        if eval_hit(index, matcher, id, &mut pcx) {
+        let matched = if let Some(ref bits) = cached_path_bits {
+            let idx = id as usize;
+            bits.get(idx >> 6)
+                .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
+        } else {
+            eval_hit(index, matcher, id, &mut pcx)
+        };
+        if matched {
             if seen >= offset && hits.len() < max {
                 hits.push(Hit {
                     id,
@@ -2777,7 +2931,9 @@ pub fn prev_reusable(prev_q: &Query, next_q: &Query) -> bool {
         || rest.starts_with(char::is_whitespace)
         || prev_q.raw.ends_with(char::is_whitespace);
     let last_word = prev_q.raw.rsplit(char::is_whitespace).next().unwrap_or("");
-    let plain_word = !last_word.contains([':', '*', '?', '!']);
+    let extended = rest.split(char::is_whitespace).next().unwrap_or("");
+    let plain_word = !last_word.contains([':', '*', '?', '!'])
+        && !extended.contains([':', '*', '?', '!', ')', '>']);
     (word_done || plain_word)
         && !prev_q.has_or()
         && !prev_q.has_not()
@@ -3040,8 +3196,8 @@ enum Matcher {
         regex: Regex,
         case_sensitive: bool,
     },
-    /// Lowercased extension list.
-    Ext(Vec<String>),
+    /// Precompiled extension matcher.
+    Ext(ExtSet),
     /// Substring on the rebuilt path; `needle` folded unless `case`. `segs`
     /// are the per-component required literals (the whole needle when it has
     /// no separator; drive letter and empties dropped otherwise) tested via
@@ -3143,7 +3299,7 @@ impl Matcher {
                         }
                     }
                 }
-                TermKind::Ext(list) => Matcher::Ext(list.clone()),
+                TermKind::Ext(list) => Matcher::Ext(ExtSet::new(list.clone())),
                 TermKind::Path(s) => {
                     let has_separator = s.contains(['\\', '/', ':']);
                     // Per-component required literals: the whole needle when
@@ -3253,7 +3409,7 @@ impl Matcher {
                 regex,
                 case_sensitive,
             } => regex_fast_match(name, kind, *guard_nl, *case_sensitive, regex),
-            Matcher::Ext(list) => ext_match(name, list),
+            Matcher::Ext(set) => set.matches(name),
             Matcher::PathSub {
                 needle,
                 case,
@@ -3307,6 +3463,84 @@ impl Matcher {
 /// Case-insensitive extension match over the raw name bytes (shared by the
 /// generic evaluator and the monomorphized scan loop): ASCII extensions take
 /// a per-query-string lowercase compare, non-ASCII folds the extension once.
+/// Precompiled extension matcher: packs short ASCII extensions (1..=8 bytes)
+/// into `u64` words with a length bitmask so the hot loop inspects only the
+/// last `max_short_len + 1` bytes of each filename.
+struct ExtSet {
+    raw: Vec<String>,
+    short_len_mask: u16,
+    max_short_len: usize,
+    packed: Vec<u64>,
+    all_short_ascii: bool,
+}
+
+impl ExtSet {
+    fn new(list: Vec<String>) -> Self {
+        let mut short_len_mask = 0u16;
+        let mut max_short_len = 0usize;
+        let mut packed = Vec::new();
+        let mut all_short_ascii = !list.is_empty();
+        for ext in &list {
+            if ext.is_ascii() && !ext.is_empty() && ext.len() <= 8 {
+                short_len_mask |= 1u16 << ext.len();
+                max_short_len = max_short_len.max(ext.len());
+                packed.push(pack_ascii_lower(ext.as_bytes()));
+            } else {
+                all_short_ascii = false;
+            }
+        }
+        Self {
+            raw: list,
+            short_len_mask,
+            max_short_len,
+            packed,
+            all_short_ascii,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, name: &[u8]) -> bool {
+        if self.all_short_ascii {
+            let len = name.len();
+            let scan_start = len.saturating_sub(self.max_short_len + 1);
+            let mut i = len;
+            while i > scan_start {
+                i -= 1;
+                let b = name[i];
+                if b == b'.' {
+                    let ext = &name[i + 1..];
+                    let elen = ext.len();
+                    if elen == 0 || (self.short_len_mask & (1u16 << elen)) == 0 {
+                        return false;
+                    }
+                    let mut word = 0u64;
+                    for (k, &eb) in ext.iter().enumerate() {
+                        if eb >= 0x80 {
+                            return false;
+                        }
+                        word |= (eb.to_ascii_lowercase() as u64) << (k * 8);
+                    }
+                    return self.packed.contains(&word);
+                }
+                if b == b'/' || b == b'\\' {
+                    return false;
+                }
+            }
+            return false;
+        }
+        ext_match(name, &self.raw)
+    }
+}
+
+#[inline]
+fn pack_ascii_lower(bytes: &[u8]) -> u64 {
+    let mut word = 0u64;
+    for (k, &b) in bytes.iter().enumerate() {
+        word |= (b.to_ascii_lowercase() as u64) << (k * 8);
+    }
+    word
+}
+
 fn ext_match(name: &[u8], list: &[String]) -> bool {
     match ext_bytes_of(name) {
         Some(e) if e.is_ascii() => list.iter().any(|x| {
@@ -4907,17 +5141,17 @@ mod tests {
             "café",
         ] {
             let q = crate::query::parse(qs);
-            let (ta, ha) = scan_entries(&ix, &Matcher::build(&q.root), MID_CAP);
-            let (tb, hb) = scan_entries_generic(&ix, &Matcher::build(&q.root), MID_CAP);
+            let (ta, ha) = scan_entries(&ix, &Matcher::build(&q.root), PHASE1_CAP);
+            let (tb, hb) = scan_entries_generic(&ix, &Matcher::build(&q.root), PHASE1_CAP);
             assert_eq!(ta, tb, "1M scan total {qs:?}");
             // Past the cap the early-stop truncation is schedule-dependent
             // (production only consumes the list when complete, i.e. total
             // <= cap): compare lists only in the complete regime.
-            if ta <= MID_CAP as u64 {
+            if ta <= PHASE1_CAP as u64 {
                 assert_eq!(ha, hb, "1M scan hits {qs:?}");
             } else {
-                assert_eq!(ha.len(), MID_CAP, "1M scan truncation {qs:?}");
-                assert_eq!(hb.len(), MID_CAP, "1M scan truncation {qs:?}");
+                assert_eq!(ha.len(), PHASE1_CAP, "1M scan truncation {qs:?}");
+                assert_eq!(hb.len(), PHASE1_CAP, "1M scan truncation {qs:?}");
             }
         }
         for qs in ["qw7x", "k20", "path:program", "*.log"] {

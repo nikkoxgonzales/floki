@@ -90,9 +90,6 @@ pub struct StatusOutcome {
     pub entries: u64,
     pub volumes: Vec<floki_proto::VolumeStatus>,
     pub rss_bytes: u64,
-    /// Service uptime; kept for protocol completeness (not shown in v1 status bar).
-    #[allow(dead_code)]
-    pub uptime_s: u64,
     pub state: IndexState,
 }
 
@@ -504,7 +501,6 @@ fn worker_main(cmds: Receiver<ToWorker>, events: Sender<FromWorker>) {
                     entries,
                     volumes,
                     rss_bytes,
-                    uptime_s,
                     state,
                     ..
                 }) => {
@@ -518,7 +514,6 @@ fn worker_main(cmds: Receiver<ToWorker>, events: Sender<FromWorker>) {
                             entries,
                             volumes,
                             rss_bytes,
-                            uptime_s,
                             state,
                         }),
                     });

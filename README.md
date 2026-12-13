@@ -1,76 +1,83 @@
-# Floki
+<div align="center">
+  <img src="docs/assets/logo.svg" alt="Floki logo" width="96" height="96" />
+  <h1>Floki</h1>
+  <p><strong>Instant, low-memory file-name search for Windows.</strong></p>
+  <p>
+    <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4?style=flat-square&logo=windows" alt="Windows 10/11" />
+    <img src="https://img.shields.io/badge/rust-1.95%2B-orange?style=flat-square&logo=rust" alt="Rust 1.95+" />
+    <img src="https://img.shields.io/badge/memory-64%20B%2Fentry-2E8555?style=flat-square" alt="64 B per entry" />
+    <a href="https://github.com/nikkoxgonzales/floki/releases"><img src="https://img.shields.io/github/v/release/nikkoxgonzales/floki?style=flat-square" alt="Latest Release" /></a>
+  </p>
+</div>
 
-Instant file-name search for Windows. Floki reads the NTFS Master File Table
-directly, stays current from the change journal, and keeps every file name on
-every drive in memory at about 55 MB per million files, so results appear
-while you are still typing.
+Floki reads the NTFS Master File Table directly, stays live from the USN change journal, and stores every file name on every drive in **64 bytes per entry**—so results appear while you are still typing, without eating gigabytes of RAM or thrashing your disks.
 
-It is built in the spirit of [voidtools Everything](https://www.voidtools.com/)
-(and uses the same query syntax), with a tighter budget for memory and CPU.
-Floki is an independent project by [Nikko Gonzales](https://github.com/nikkoxgonzales),
-not affiliated with voidtools.
+Built in the spirit of [voidtools Everything](https://www.voidtools.com/) (with compatible query syntax) and a strict budget for memory, CPU, and clean kernel I/O. Floki is an independent project by [Nikko Gonzales](https://github.com/nikkoxgonzales), not affiliated with voidtools.
 
-![Floki searching C:\Windows\System32 for "shell"](docs/screenshot.png)
+<p align="center">
+  <img src="docs/assets/screenshot-dark.png" alt="Floki Dark theme search results" width="100%" />
+</p>
 
-## At a glance
-
-Measured on a 16-core desktop with five drives (four NTFS, one ReFS Dev Drive):
-
-| | |
-|---|---|
-| Files indexed | 11.8 million |
-| Indexer memory | 630 MB (≈ 54 MB per million files) |
-| `python`, 1,092,658 matches | 115 ms |
-| Typing `p` → `python`, per keystroke | 38–128 ms |
-| Rare terms, `wfn:notepad.exe`, `ext:` lists | under 50 ms |
-| Indexer CPU while idle and following changes | ≈ 0.2 % |
-| Full index load at startup | ≈ 2.5 s, no rescan |
+<details>
+  <summary>More screenshots (Light theme &amp; Start screen)</summary>
+  <br />
+  <p align="center">
+    <img src="docs/assets/screenshot-light.png" alt="Floki Light theme search results" width="49%" />
+    <img src="docs/assets/screenshot-start.png" alt="Floki Start screen with indexed drives and query chips" width="49%" />
+  </p>
+</details>
 
 ## Features
 
-- **Whole-drive search as you type.** Names, folders and paths across every
-  NTFS and ReFS volume, with Everything-style syntax: AND / OR / NOT,
-  wildcards, `ext:`, `path:`, `folder:`, `file:`, `regex:`, `case:`, `wfn:`.
-- **No directory walking on NTFS.** The first index of a drive comes straight
-  from the MFT; after that the USN change journal keeps it live, including
-  while Floki was closed (the journal is replayed on start).
-- **ReFS and Dev Drives.** ReFS has no MFT, so its first scan walks folders at
-  background priority; after that it follows the change journal like NTFS.
-- **A quiet indexer.** Runs at below-normal priority with background I/O for
-  scans, never more than two searches at once, and refuses to stall: a sort
-  that would have to read the disk for too many files says so instead.
-- **A keyboard-first window.** Tray icon, global hotkey (`Ctrl+Alt+Space`),
-  sortable columns, light and dark themes, sizes and dates read lazily for
-  the rows on screen only.
-- **A CLI** (`flk`) for scripts and pipelines.
-- **An MCP server** so AI assistants such as Claude Code, Claude Desktop or
-  Cursor can search your file names: over HTTP with a bearer token, or over
-  stdio.
+- **Sub-10 ms whole-drive search as you type.** Everything-style syntax across every NTFS and ReFS volume: boolean AND / OR / NOT, wildcards, `ext:`, `path:`, `parent:`, `folder:`, `file:`, `regex:`, `case:`, `wfn:`, and type macros (`audio:`, `video:`, `doc:`, `pic:`, `zip:`, `exe:`).
+- **Quick-filter strip &amp; inline preview (`Alt+P`).** One-click filter pills (`All`, `Files`, `Folders`, `Docs`, `Code`, `Media`, `Case`, `Regex`) compose cleanly with your query, and an optional resizable preview pane inspects text/code files, folder contents, and binary headers without leaving the keyboard.
+- **Zero directory walking on NTFS.** The initial index streams straight from the MFT (`FSCTL_ENUM_USN_DATA`); afterwards the USN change journal keeps it live and replays changes that happened while Floki was closed. ReFS / Dev Drives fall back to background-priority folder walking plus USN tailing.
+- **Safe, cancellable I/O &amp; quiet background indexing.** NTFS volume handles use overlapped I/O (`FILE_FLAG_OVERLAPPED`) with `CancelIoEx` cancellation and full IRP draining on stop. Scanning runs at lowest priority with background I/O, never more than two concurrent searches, and caps disk-stat sorts so the UI never stalls.
+- **Keyboard-first desktop UI.** Global toggle hotkey (`Ctrl+Alt+Space`), system tray, draggable column dividers, category-tinted icons, Dark &amp; Light themes, and lazy on-screen size/date loading.
+- **CLI (`flk`) &amp; MCP server.** Scriptable command-line client plus a built-in [Model Context Protocol](https://modelcontextprotocol.io/) server (HTTP with bearer token, or stdio) so AI assistants can search your drives safely.
+
+## Benchmarks
+
+### Synthetic 1M-entry benchmark (`bench_1m`, release build)
+
+Measured on **1,026,401 indexed entries** with **26,000 pending journal mutations** (`65,706,157` bytes total = **64.0 B/entry**):
+
+| Query | Matches | Active (`search_ms`) | Quiet (`search_ms`) |
+|---|---:|---:|---:|
+| `path:program` | 83,335 | **0.5 ms** | **0.2 ms** |
+| `k20` | 19,000 | **2.3 ms** | **1.9 ms** |
+| `case:Windows` | 51,765 | **2.8 ms** | — |
+| `mid100` | 100,000 | **4.0 ms** | — |
+| `ext:rs` | 100,000 | **6.1 ms** | **2.8 ms** |
+| `ext:dll,exe,log,md,rs,txt` | 600,000 | **8.3 ms** | **3.1 ms** |
+| `*.log` | 100,000 | **8.9 ms** | **3.5 ms** |
+
+### Multi-drive desktop footprint
+
+Measured on a 16-core Windows 11 desktop across five drives (four NTFS, one ReFS Dev Drive):
+
+| Metric | Value |
+|---|---|
+| Files indexed | 11.8 million |
+| Indexer memory | 630 MB (≈ 54 MB per million files) |
+| Idle CPU while following USN journals | ≈ 0.2% |
+| Cold startup from `index.bin` (no rescan) | ≈ 2.5 s |
 
 ## Requirements
 
-- Windows 10 or 11, NTFS or ReFS volumes.
-- Administrator rights for the indexer (`flokid`), which reads the MFT and the
-  change journal. The window and the CLI run as a normal user and talk to the
-  indexer over a named pipe.
-- To build: stable Rust 1.95 or newer with the MSVC toolchain.
+- **OS:** Windows 10 or Windows 11 (NTFS and/or ReFS volumes).
+- **Privileges:** Administrator rights for `flokid.exe` (required by Windows to read the NTFS MFT and USN journal). `floki.exe` and `flk.exe` run as a standard user and talk to `flokid` over a named pipe.
+- **Building from source:** Stable Rust 1.95+ with the MSVC toolchain.
 
-## Download
+## Download &amp; Install
 
-Grab `floki-<version>-windows-x64.zip` from
-[Releases](https://github.com/nikkoxgonzales/floki/releases), unzip it to a
-folder you'll keep (for example `%LOCALAPPDATA%\Programs\Floki`), and continue
-with [Getting started](#getting-started).
+Grab `floki-<version>-windows-x64.zip` from [Releases](https://github.com/nikkoxgonzales/floki/releases), unzip it to a permanent folder (for example `%LOCALAPPDATA%\Programs\Floki`), and run `floki.exe`.
 
-The binaries are built from the tagged source by GitHub Actions and are not
-code-signed yet, so Windows SmartScreen may warn on first run (*More info* →
-*Run anyway*) and the indexer's admin prompt shows an unknown publisher. To
-check a download, compare it with `SHA256SUMS.txt` on the release, or verify
-where it was built:
-
-```sh
-gh attestation verify floki-v0.1.2-windows-x64.zip --repo nikkoxgonzales/floki
-```
+> **Note:** Release binaries are built by GitHub Actions and are not code-signed yet, so Windows SmartScreen may prompt on first run (*More info* → *Run anyway*). You can verify any release archive against `SHA256SUMS.txt` or GitHub provenance:
+>
+> ```sh
+> gh attestation verify floki-v0.1.3-windows-x64.zip --repo nikkoxgonzales/floki
+> ```
 
 ## Build from source
 
@@ -80,204 +87,114 @@ cd floki
 cargo build --release
 ```
 
-This produces three programs in `target/release/`. Keep them in one folder;
-the window looks for `flokid.exe` next to itself.
+Keep the three binaries in `target/release/` together in one folder (`floki.exe` locates `flokid.exe` beside itself):
 
-| Program | What it is |
+| Binary | Role |
 |---|---|
-| `flokid.exe` | The indexer. Runs elevated, holds the index, answers searches. |
-| `floki.exe` | The search window, tray icon and hotkey. |
-| `flk.exe` | The command-line client, and the MCP server over stdio. |
+| `flokid.exe` | Elevated indexer daemon: scans MFT/ReFS, tails USN journals, answers pipe queries. |
+| `floki.exe` | Desktop search window, tray icon, global hotkey, and optional MCP HTTP server. |
+| `flk.exe` | Command-line client for scripts/pipelines and stdio MCP bridge. |
 
 ## Getting started
 
-1. **Start the indexer.** From an elevated terminal:
-
+1. **Start the indexer.** Open `floki.exe` and click **Start indexer** (or **Start at sign-in**) on the welcome card, or run from an elevated terminal:
    ```sh
-   flokid install   # start it now and at every sign-in, no UAC prompt afterwards
+   flokid install   # start now and at every sign-in (copies to C:\Program Files\Floki)
    # or, for this session only:
    flokid run
    ```
+2. **Search immediately.** Press `Ctrl+Alt+Space` from anywhere to toggle the window. Results stream in while the first MFT scan is still running.
+3. **Configure startup.** In **Settings → General**, enable *Open Floki at sign-in*, *Start the indexer at sign-in*, and *Start in the tray*.
 
-   You can also skip this step: open `floki.exe` and click **Start indexer**
-   or **Start it at every sign-in** on the panel it shows.
+State is stored in `%LOCALAPPDATA%\Floki\`: `index.bin` (saved every 10 minutes and on exit), `flokid.log`, and `mcp.json`.
 
-   `install` copies `flokid.exe` to `C:\Program Files\Floki`, where only
-   administrators can change it, because Windows runs that copy elevated at
-   every sign-in. After you update Floki, run `flokid install` again (or turn
-   **Start it at every sign-in** off and on) so the sign-in task gets the
-   new version.
+## Query syntax
 
-2. **Open the window** with `floki.exe`, or press `Ctrl+Alt+Space` once it is
-   in the tray. The first index of a large NTFS drive takes a minute or so;
-   results appear while it runs, and the status line says when they are
-   still incomplete.
+Plain text matches anywhere in the **file or folder name**, case-insensitively.
 
-3. **Make it permanent** in Settings → General: turn on *Open Floki at
-   sign-in* and *Start the indexer at sign-in*. *Start in the tray* (on by
-   default) keeps the window hidden at sign-in until the hotkey shows it.
-
-Floki keeps its state in `%LOCALAPPDATA%\Floki\`: `index.bin` (saved every
-ten minutes and on shutdown), `flokid.log`, and `mcp.json` once MCP is set up.
-
-## Searching
-
-Plain text matches anywhere in the **name**, ignoring case.
-
-| Query | Finds |
+| Query | Matches |
 |---|---|
-| `report 2024` | names containing both words |
-| `jpg\|png` | either word |
-| `!tmp` | names without `tmp` |
-| `"program files"` | the exact phrase, spaces included |
-| `*.rs`, `rep?rt` | whole-name wildcards (`*` any run, `?` one character) |
-| `ext:jpg;png;gif` | by extension |
-| `path:projects\api` | text anywhere in the full path |
-| `d:`, `c:\users\me` | everything on a drive, or under a path |
-| `parent:c:\projects` | only the direct children of that folder |
-| `audio:` `video:` `doc:` `pic:` `zip:` `exe:` | file types (`audio:live` stacks with a name) |
-| `folder:node_modules` / `file:readme` | only folders / only files |
-| `regex:^IMG_\d+` | a regular expression on the name |
-| `case:README` | case-sensitive (stacks: `case:regex:^A`) |
-| `wfn:notepad.exe` | the whole file name, exactly |
-| `(jpg\|png) holiday` | grouping |
+| `report 2024` | Names containing both words (AND) |
+| `jpg\|png` | Either word (OR) |
+| `!tmp` | Names excluding `tmp` (NOT) |
+| `"program files"` | Exact phrase including spaces |
+| `*.rs`, `rep?rt` | Whole-name wildcards (`*` any run, `?` one character) |
+| `ext:jpg;png;gif` | By extension (comma or semicolon separated) |
+| `path:projects\api` | Substring anywhere in the full path |
+| `d:`, `c:\users\me` | Everything on a drive or under a folder |
+| `parent:c:\projects` | Direct children of a folder only |
+| `audio:` `video:` `doc:` `pic:` `zip:` `exe:` | File-type macros (stackable: `doc:invoice`) |
+| `folder:node_modules` / `file:readme` | Restrict to folders or files |
+| `regex:^IMG_\d+` | Regular expression on the name |
+| `case:README` | Case-sensitive match (stackable: `case:regex:^A`) |
+| `wfn:notepad.exe` | Exact whole file name |
+| `(jpg\|png) holiday` | Parenthesized grouping |
 
-Click a column header to sort by it, and again to reverse. Date sorts start
-with the newest. The index holds names only, so sorting by date reads each
-match's dates from disk; past 200,000 matches Floki asks you to narrow the
-search rather than spend minutes on it.
+Click a column header to sort (click again to reverse). Because the index stores names only for its 64 B/entry footprint, sorting by Modified date reads timestamps lazily from disk and asks you to narrow queries above 200,000 matches.
 
-### Keyboard
+## Keyboard shortcuts
 
-| Key | Action |
+| Shortcut | Action |
 |---|---|
-| `Ctrl+Alt+Space` | show or hide Floki from anywhere |
-| `↑` `↓` `PgUp` `PgDn` `Home` `End` | move through results |
-| `Enter` / double-click | open |
-| `Ctrl+Enter` | show in Explorer |
-| `Ctrl+C` | copy the full path |
-| `Del` | move to the Recycle Bin |
-| `Shift+F10` / right-click | actions for the result |
-| `F2` / `Ctrl+L` | back to the search box |
-| `Ctrl+,` | Settings |
-| `F1` | search syntax and shortcuts |
-| `Esc` | clear the search, then hide to the tray |
+| `Ctrl+Alt+Space` | Show or hide Floki from anywhere |
+| `↑` `↓` `PgUp` `PgDn` `Home` `End` | Navigate results |
+| `Enter` / double-click | Open selected item |
+| `Ctrl+Enter` | Reveal in File Explorer |
+| `Alt+P` | Toggle inline preview pane |
+| `Ctrl+C` | Copy full path |
+| `Del` | Move to Recycle Bin |
+| `Shift+F10` / right-click | Context menu |
+| `F2` / `Ctrl+L` | Focus search box |
+| `Ctrl+,` | Open Settings |
+| `F1` | Query syntax &amp; shortcuts help |
+| `Esc` | Clear search, then hide to tray |
 
-## Command line
+## Command line (`flk`)
 
 ```sh
 flk report                      # full paths, one per line
 flk -n 20 -s path "*.toml"      # 20 results sorted by path
 flk -l -s newest "*.log"        # long listing: modified (UTC), size, path
-flk --stats python              # results, then match count and timings on stderr
-flk --json "ext:pdf invoice"    # the raw JSON response
+flk --stats python              # results + match count and timings on stderr
+flk --json "ext:pdf invoice"    # raw JSON response
 flk status                      # files, drives, memory, state
-flk rescan C                    # rescan one drive (omit the letter for all)
+flk rescan C                    # rescan one drive (omit letter for all)
 flk shutdown                    # save the index and stop the indexer
 ```
 
-Sorts: `name`, `path`, `modified`, `created`, each reversible with a leading
-`-`; `newest` and `oldest` are shortcuts. Exit codes: `0` results found, `1`
-no results, `2` indexer not running, `3` error.
+Sorts: `name`, `path`, `modified`, `created` (prefix with `-` to reverse; `newest` and `oldest` are shortcuts). Exit codes: `0` matches found, `1` no matches, `2` indexer not running, `3` error.
 
 ## AI assistants (MCP)
 
-Floki can serve its index to AI assistants over the
-[Model Context Protocol](https://modelcontextprotocol.io/). Assistants get two
-tools, `search_files` and `index_status`. Answers are compact text that keeps
-token use low: a first line with the number of matches and the next page
-offset, then one path per line, with runs of files in the same folder
-grouped under it. Assistants see names, folders, sizes and dates, never file
-contents.
+Floki exposes two read-only MCP tools—`search_files` and `index_status`—using a compact folder-grouped text format that keeps token usage minimal. Assistants see names, paths, sizes, and timestamps, never file contents.
 
-**Over HTTP.** In Settings → MCP, turn on *Serve MCP while Floki is open*.
-The endpoint is `http://127.0.0.1:7457/mcp`, reachable from this PC only
-unless you choose *Other devices on my network too*. Every request needs the
-bearer token shown on that tab (256 random bits, stored in `mcp.json`, can be
-regenerated). The tab copies a ready-made setup command, for example:
+- **Over HTTP:** Enable *Serve MCP while Floki is open* in **Settings → MCP** (`http://127.0.0.1:7457/mcp`, secured by a 256-bit bearer token in `mcp.json`):
+  ```sh
+  claude mcp add --transport http floki http://127.0.0.1:7457/mcp \
+    --header "Authorization: Bearer <token>"
+  ```
+- **Over stdio:** Local-only, no port or token needed:
+  ```sh
+  claude mcp add floki -- "C:\path\to\flk.exe" mcp
+  ```
 
-```sh
-claude mcp add --transport http floki http://127.0.0.1:7457/mcp \
-  --header "Authorization: Bearer <token>"
+## Architecture
+
+```text
+crates/
+├── floki-core      Compact 64 B/entry arena index, query parser, parallel Top-K search, persistence
+├── floki-ntfs      Overlapped NTFS MFT enumeration, USN journal tailing, cancellable I/O
+├── floki-proto     Named-pipe JSON-line protocol shared by daemon, UI, and CLI
+├── floki-service   Elevated indexer daemon (flokid), ReFS walker, background persist & rescan
+├── floki-ui        egui desktop window (floki), preview pane, tray icon, hotkey, MCP HTTP server
+└── floki-cli       Command-line client (flk) and stdio MCP bridge
 ```
 
-The LAN option is plain HTTP, so use it only on networks you trust.
-
-**Over stdio.** No port, no token, this PC only:
-
-```sh
-claude mcp add floki -- "C:\path\to\flk.exe" mcp
-```
-
-Either way the indexer must be running; the HTTP endpoint lives in the
-window's process and runs while Floki is open or in the tray.
-
-## How it works
-
-1. **Scan.** `FSCTL_ENUM_USN_DATA` streams every MFT record in 1 MiB buffers
-   into the index in batches, so results are searchable after the first
-   batch. One drive scans at a time on a lowest-priority thread. ReFS
-   volumes are walked folder by folder instead.
-2. **Follow.** One thread per drive reads the USN journal every 750 ms and
-   applies creates, deletes and renames under a short write lock. Journals
-   are grown to 256 MB so a busy day doesn't wrap them; if one does wrap,
-   that drive is rescanned in the background while the old data stays
-   searchable.
-3. **Store.** Each entry is 24 bytes (file reference, parent reference, name
-   offset and length, flags) plus its name in a shared byte arena. Full
-   paths are never stored; they are rebuilt by walking parent links, with
-   per-folder caching during a search.
-4. **Search.** Queries run in parallel over the arena on at most half the
-   cores, with block-level presence bitmaps to skip regions that cannot
-   match. Typing one more character searches inside the previous results.
-   Nothing on the request path reads the disk while the index is locked.
-5. **Serve.** `\\.\pipe\floki` speaks newline-delimited JSON; the window,
-   `flk` and the MCP server are all clients of it.
-
-## Resource budget
-
-Floki treats these as hard limits; breaking one is a bug.
-
-- **Idle:** 0 % CPU, under 2 % while following the journal.
-- **Searching:** at most half the cores for one query, at most two queries
-  in flight.
-- **Scanning:** one enumeration thread at lowest priority, the whole process
-  under about 25 % of total CPU.
-- **Memory:** at most 60 MB per million files, flat over time.
-- **No linear passes per request** beyond the search itself.
-
-## Status
-
-Early but in daily use. The index file format (`FLOKIDX2`) and the pipe
-protocol are versioned but not yet frozen. Not supported yet: content
-search, network drives, FAT/exFAT volumes, and Everything's IPC interface for
-launcher plugins.
-
-## Project layout
-
-| Path | Contents |
-|---|---|
-| `crates/floki-core` | index and query engine; no Windows APIs, testable anywhere |
-| `crates/floki-ntfs` | volume handles, MFT enumeration, journal reading, file metadata |
-| `crates/floki-service` | `flokid`: scanning, live updates, persistence, pipe server |
-| `crates/floki-proto` | pipe protocol types and framing |
-| `crates/floki-ui` | `floki`: egui window, tray, hotkey |
-| `crates/floki-cli` | `flk` |
-| `crates/floki-mcp` | MCP server: JSON-RPC, HTTP transport, compact result text |
-| `crates/floki-bench` | offline benchmark over a saved `index.bin` |
-| `docs/` | architecture contract and research notes |
-
-```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-## Author
-
-Floki is written and maintained by **Nikko Gonzales**
-([@nikkoxgonzales](https://github.com/nikkoxgonzales)). Bug reports and ideas
-are welcome in [Issues](https://github.com/nikkoxgonzales/floki/issues).
+1. **Scan:** `FSCTL_ENUM_USN_DATA` streams MFT records in 1 MiB overlapped buffers in batches so results appear immediately; ReFS volumes walk folders at background priority.
+2. **Follow:** One thread per volume tails the USN journal every 750 ms (journals grown to 256 MB) and applies creates, deletes, and renames under a short write lock.
+3. **Store:** Each entry is 24 bytes (file ref, parent ref, name offset/len, flags) plus UTF-8 name bytes in a packed arena—no duplicated full paths.
+4. **Search:** Parallel single-pass Top-K arena scanning on at most half the CPU cores with packed extension sets, block-level presence bitmaps, cached `path:` bitsets, and incremental narrowing as you type.
 
 ## License
 
-[MIT](LICENSE)
+MIT — see [LICENSE](LICENSE).

@@ -591,8 +591,9 @@ fn bootstrap_volume(shared: &Arc<Shared>, letter: char) {
     if is_shutdown(shared) {
         return;
     }
-    let handle = match VolumeHandle::open(letter) {
+    let handle = match VolumeHandle::open_cancellable(letter, Some(shared.cancel.clone())) {
         Ok(handle) => handle,
+        Err(NtfsError::Cancelled) => return,
         Err(e) => {
             tracing::warn!(target: "flokid", volume = %letter, error = %e, "cannot open volume");
             return;
@@ -822,6 +823,9 @@ fn replay_journal(
                 full_rescan(shared, letter);
             }
         }
+        Err(NtfsError::Cancelled) => {
+            tracing::info!(target: "flokid", volume = %letter, "journal replay cancelled at shutdown");
+        }
         Err(e) => {
             tracing::warn!(target: "flokid", volume = %letter, error = %e, "journal replay failed");
         }
@@ -927,8 +931,9 @@ fn full_rescan(shared: &Arc<Shared>, letter: char) {
     if is_shutdown(shared) {
         return;
     }
-    let handle = match VolumeHandle::open(letter) {
+    let handle = match VolumeHandle::open_cancellable(letter, Some(shared.cancel.clone())) {
         Ok(handle) => handle,
+        Err(NtfsError::Cancelled) => return,
         Err(e) => {
             tracing::warn!(target: "flokid", volume = %letter, error = %e, "rescan: cannot open volume");
             return;
@@ -1104,6 +1109,10 @@ fn scan_new_volume(
             clear_volume_incomplete(letter);
             log_scan_complete(letter, done, started);
         }
+        Err(NtfsError::Cancelled) => {
+            mark_volume_incomplete(letter);
+            tracing::info!(target: "flokid", volume = %letter, "scan cancelled at shutdown");
+        }
         Err(e) => {
             // Partial entries (and, for a new volume, its cursor) must never
             // be saved as a finished scan: the next boot would only replay
@@ -1262,6 +1271,10 @@ fn rescan_existing_volume(
                 .clear();
             clear_volume_incomplete(letter);
             log_scan_complete(letter, done, started);
+        }
+        Err(NtfsError::Cancelled) => {
+            mark_volume_incomplete(letter);
+            tracing::info!(target: "flokid", volume = %letter, "rescan cancelled at shutdown");
         }
         Err(e) => {
             // Partial entries (and, for a new volume, its cursor) must never
@@ -1468,8 +1481,7 @@ fn tail_loop(shared: &Arc<Shared>, letter: char) {
     // Why the loop exited; logged (with the letter) on the way out.
     let mut stop_reason = "shutdown requested";
     while !is_shutdown(shared) {
-        std::thread::sleep(TAIL_INTERVAL);
-        if is_shutdown(shared) {
+        if shared.sleep_or_shutdown(TAIL_INTERVAL) {
             break;
         }
         // Monitor disabled mid-run: exit, keep the scan-only snapshot.
@@ -1486,7 +1498,7 @@ fn tail_loop(shared: &Arc<Shared>, letter: char) {
             break;
         }
         if handle.is_none() {
-            match VolumeHandle::open(letter) {
+            match VolumeHandle::open_cancellable(letter, Some(shared.cancel.clone())) {
                 Ok(opened) => {
                     if offline_ticks > 0 {
                         tracing::info!(target: "flokid", volume = %letter, offline_ticks, "tail: volume open again");
@@ -1500,6 +1512,7 @@ fn tail_loop(shared: &Arc<Shared>, letter: char) {
                     offline_ticks = 0;
                     absent_ticks = 0;
                 }
+                Err(NtfsError::Cancelled) => break,
                 Err(e) => {
                     offline_ticks = offline_ticks.saturating_add(1);
                     // AccessDenied = present but inaccessible: keep retrying
@@ -1584,6 +1597,7 @@ fn tail_loop(shared: &Arc<Shared>, letter: char) {
                     full_rescan(shared, letter);
                 }
             }
+            Err(NtfsError::Cancelled) => break,
             Err(NtfsError::JournalDeleteInProgress) => {
                 tracing::debug!(target: "flokid", volume = %letter, "journal delete in progress; retrying");
             }
@@ -1837,12 +1851,8 @@ fn spawn_persist(shared: &Arc<Shared>) {
         .spawn(move || {
             while !is_shutdown(&worker) {
                 // Sleep in 5 s slices so shutdown reacts promptly.
-                let slices = SAVE_INTERVAL.as_secs() / 5;
-                for _ in 0..slices {
-                    std::thread::sleep(Duration::from_secs(5));
-                    if is_shutdown(&worker) {
-                        return;
-                    }
+                if worker.sleep_or_shutdown(SAVE_INTERVAL) {
+                    return;
                 }
                 // Park every tail for the save. Unparked, a busy tail made the
                 // save-fold race 3 times and fall back to the in-lock rebuild
@@ -1902,8 +1912,7 @@ fn spawn_arrival_poll(shared: &Arc<Shared>) {
             while !is_shutdown(&worker) {
                 let slices = ARRIVAL_INTERVAL.as_secs() / 5;
                 for _ in 0..slices {
-                    std::thread::sleep(Duration::from_secs(5));
-                    if is_shutdown(&worker) {
+                    if worker.sleep_or_shutdown(Duration::from_secs(5)) {
                         return;
                     }
                     // Cheap liveness check every 5 s: a dead or never-started
@@ -2101,8 +2110,7 @@ fn spawn_rescan_worker(shared: &Arc<Shared>) {
         .name("flokid-rescan".to_owned())
         .spawn(move || {
             while !is_shutdown(&worker) {
-                std::thread::sleep(Duration::from_millis(500));
-                if is_shutdown(&worker) {
+                if worker.sleep_or_shutdown(Duration::from_millis(500)) {
                     return;
                 }
                 let requests = {

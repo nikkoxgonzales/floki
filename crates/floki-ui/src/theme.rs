@@ -77,7 +77,7 @@ pub fn palette(ctx: &egui::Context) -> Palette {
 }
 
 /// Query-line text size.
-pub const QUERY_SIZE: f32 = 22.0;
+pub const QUERY_SIZE: f32 = 18.0;
 /// Body text size (rows, settings).
 pub const BODY_SIZE: f32 = 14.0;
 /// Captions, header row, status line.
@@ -244,19 +244,65 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) {
     });
 }
 
+/// Subtle live-status green tuned for dark and light backgrounds.
+#[must_use]
+pub fn live_green(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0x57, 0xab, 0x5a)
+    } else {
+        Color32::from_rgb(0x21, 0x7a, 0x36)
+    }
+}
+
+/// Category-tinted icon color for a file/folder kind.
+#[must_use]
+pub fn icon_color(kind: IconKind, p: Palette, dark: bool) -> Color32 {
+    match kind {
+        IconKind::Folder => {
+            if dark {
+                Color32::from_rgb(0xe8, 0xb0, 0x4b)
+            } else {
+                Color32::from_rgb(0xc2, 0x7d, 0x0e)
+            }
+        }
+        IconKind::Document => {
+            if dark {
+                Color32::from_rgb(0x6c, 0xb6, 0xff)
+            } else {
+                Color32::from_rgb(0x1f, 0x6f, 0xc4)
+            }
+        }
+        IconKind::Image => {
+            if dark {
+                Color32::from_rgb(0xf4, 0x70, 0x67)
+            } else {
+                Color32::from_rgb(0xc7, 0x3e, 0x3a)
+            }
+        }
+        IconKind::Executable => live_green(dark),
+        IconKind::Archive => {
+            if dark {
+                Color32::from_rgb(0xb0, 0x83, 0xf0)
+            } else {
+                Color32::from_rgb(0x76, 0x43, 0xc4)
+            }
+        }
+        IconKind::File => p.muted,
+    }
+}
+
 /// Paint the 14 px row icon for `kind` centred in `rect`: a filled folder,
-/// or an outlined page with a folded corner. Shapes, not emoji glyphs (the
-/// fallback emoji font rendered them at mismatched sizes and weights).
+/// or an outlined page with a folded corner and subtle category mark.
 pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind, color: Color32) {
     let c = rect.center();
     if kind == IconKind::Folder {
-        let body = egui::Rect::from_center_size(c + egui::vec2(0.0, 1.0), egui::vec2(14.0, 10.0));
+        let body = egui::Rect::from_center_size(c + egui::vec2(0.0, 1.0), egui::vec2(14.0, 9.5));
         let tab = egui::Rect::from_min_size(body.min - egui::vec2(0.0, 2.5), egui::vec2(6.0, 3.0));
         painter.rect_filled(tab, CornerRadius::same(1), color);
         painter.rect_filled(body, CornerRadius::same(2), color);
         return;
     }
-    let w = 10.0;
+    let w = 10.5;
     let h = 13.0;
     let fold = 3.5;
     let min = c - egui::vec2(w / 2.0, h / 2.0);
@@ -267,18 +313,67 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind, col
         min + egui::vec2(w, h),
         min + egui::vec2(0.0, h),
     ];
-    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.2, color)));
+    let stroke = Stroke::new(1.25, color);
+    painter.add(egui::Shape::closed_line(pts, stroke));
     painter.line_segment(
         [
             min + egui::vec2(w - fold, 0.0),
             min + egui::vec2(w - fold, fold),
         ],
-        Stroke::new(1.2, color),
+        stroke,
     );
     painter.line_segment(
         [min + egui::vec2(w - fold, fold), min + egui::vec2(w, fold)],
-        Stroke::new(1.2, color),
+        stroke,
     );
+    // Category-specific interior mark for fast visual scanning.
+    match kind {
+        IconKind::Document => {
+            let y1 = min.y + 7.0;
+            let y2 = min.y + 9.5;
+            painter.line_segment([egui::pos2(min.x + 2.5, y1), egui::pos2(min.x + 8.0, y1)], Stroke::new(1.1, color));
+            painter.line_segment([egui::pos2(min.x + 2.5, y2), egui::pos2(min.x + 6.5, y2)], Stroke::new(1.1, color));
+        }
+        IconKind::Image => {
+            painter.circle_filled(egui::pos2(min.x + 3.5, min.y + 6.5), 1.3, color);
+            painter.line_segment([egui::pos2(min.x + 2.0, min.y + 11.0), egui::pos2(min.x + 5.5, min.y + 8.0)], Stroke::new(1.1, color));
+            painter.line_segment([egui::pos2(min.x + 5.5, min.y + 8.0), egui::pos2(min.x + 8.5, min.y + 11.0)], Stroke::new(1.1, color));
+        }
+        IconKind::Executable => {
+            painter.line_segment([egui::pos2(min.x + 2.8, min.y + 6.5), egui::pos2(min.x + 5.2, min.y + 8.5)], Stroke::new(1.2, color));
+            painter.line_segment([egui::pos2(min.x + 5.2, min.y + 8.5), egui::pos2(min.x + 2.8, min.y + 10.5)], Stroke::new(1.2, color));
+        }
+        IconKind::Archive => {
+            for dy in [5.5, 7.8, 10.1] {
+                painter.line_segment([egui::pos2(min.x + 3.5, min.y + dy), egui::pos2(min.x + 6.5, min.y + dy)], Stroke::new(1.2, color));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Paint a sidebar-preview toggle icon centred in `rect`.
+pub fn paint_preview_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32, active: bool) {
+    let box_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 11.0));
+    let stroke = Stroke::new(1.3, color);
+    painter.rect_stroke(box_rect, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+    let split_x = box_rect.right() - 5.0;
+    if active {
+        let pane = egui::Rect::from_min_max(egui::pos2(split_x, box_rect.top()), box_rect.max);
+        painter.rect_filled(pane, CornerRadius::same(1), color.gamma_multiply(0.35));
+    }
+    painter.line_segment([egui::pos2(split_x, box_rect.top()), egui::pos2(split_x, box_rect.bottom())], stroke);
+}
+
+/// Paint a crisp vector magnifying-glass icon centred in `rect`.
+pub fn paint_search_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let c = rect.center() - egui::vec2(1.5, 1.5);
+    let r = 6.0;
+    let stroke = Stroke::new(1.75, color);
+    painter.circle_stroke(c, r, stroke);
+    let start = c + egui::vec2(r * 0.72, r * 0.72);
+    let end = start + egui::vec2(4.2, 4.2);
+    painter.line_segment([start, end], stroke);
 }
 
 /// Name text with matched substrings lit in the accent.
@@ -290,7 +385,7 @@ pub fn highlight_job(name: &str, ranges: &[(usize, usize)], p: Palette, size: f3
         ..Default::default()
     };
     let hit_fmt = TextFormat {
-        font_id: egui::FontId::proportional(size),
+        font_id: egui::FontId::new(size, semibold()),
         color: p.match_fg,
         background: p.match_bg,
         ..Default::default()

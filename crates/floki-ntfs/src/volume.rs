@@ -18,19 +18,28 @@
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER,
-    ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE,
-    ERROR_NO_MORE_FILES, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_IO_PENDING, ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED,
+    ERROR_JOURNAL_NOT_ACTIVE, ERROR_NO_MORE_FILES, ERROR_OPERATION_ABORTED, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo,
     GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
+};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
+};
 
+#[cfg(test)]
+use crate::ffi::ParsedRecord;
 use crate::ffi::{
-    CreateUsnJournalData, MftEnumDataV0, MftEnumDataV1, ParsedRecord, ReadUsnJournalDataV0,
+    CreateUsnJournalData, MftEnumDataV0, MftEnumDataV1, ReadUsnJournalDataV0,
     ReadUsnJournalDataV1, UsnJournalDataV1, FSCTL_CREATE_USN_JOURNAL, FSCTL_ENUM_USN_DATA,
     FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, USN_JOURNAL_DATA_V0_LEN,
     USN_JOURNAL_DATA_V1_WIRE_LEN, USN_MAJOR_VERSION_V3, USN_REASON_CLOSE, USN_REASON_FILE_CREATE,
@@ -41,6 +50,8 @@ use crate::{frn_index, pack_file_id, FsKind, NtfsError, ROOT_FRN_INDEX};
 
 use std::collections::HashSet;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Output buffer size for enumeration/journal reads: 1 MiB.
 ///
@@ -262,7 +273,7 @@ fn walk_records_ref(
 /// signature is preserved while still avoiding the per-record `Vec<u16>` of
 /// the old `parse_record_at` path. Used by unit tests; the production
 /// `enumerate`/`read_journal` paths use [`walk_records_ref`] directly.
-#[allow(dead_code)]
+#[cfg(test)]
 fn walk_records(
     data: &[u8],
     fs: FsKind,
@@ -288,31 +299,163 @@ fn walk_records(
     )
 }
 
+/// Shared cancellation token for in-flight volume I/O.
+///
+/// Calling [`CancelToken::cancel`] sets the cancellation flag, signals the
+/// Win32 manual-reset event so any thread waiting on an overlapped
+/// `DeviceIoControl` wakes immediately, and issues `CancelIoEx` on every
+/// currently registered [`VolumeHandle`] without ever closing a handle from
+/// another thread. Handles unregister themselves under the same mutex strictly
+/// before `CloseHandle`, preventing use-after-close races.
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    inner: Arc<CancelInner>,
+}
+
+#[derive(Debug)]
+struct CancelInner {
+    cancelled: AtomicBool,
+    event: HANDLE,
+    handles: Mutex<Vec<HANDLE>>,
+}
+
+// SAFETY: `event` is a Win32 manual-reset event safe to signal/wait across
+// threads and closed once in `Drop`; `handles` is guarded by `Mutex`, and
+// entries are only used for `CancelIoEx` while the owning `VolumeHandle` is
+// still live (unregistered before `CloseHandle`).
+unsafe impl Send for CancelInner {}
+unsafe impl Sync for CancelInner {}
+
+impl Drop for CancelInner {
+    fn drop(&mut self) {
+        if !self.event.is_null() {
+            // SAFETY: `event` came from `CreateEventW` and is closed once here.
+            unsafe {
+                CloseHandle(self.event);
+            }
+        }
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    /// Create an uncancelled token backed by a Win32 manual-reset event.
+    #[must_use]
+    pub fn new() -> Self {
+        // SAFETY: default security, manual-reset (1), initially nonsignaled (0), unnamed.
+        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        Self {
+            inner: Arc::new(CancelInner {
+                cancelled: AtomicBool::new(false),
+                event,
+                handles: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// True once [`CancelToken::cancel`] has been called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Cancel all in-flight and future I/O bound to this token. Idempotent.
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::SeqCst);
+        if !self.inner.event.is_null() {
+            // SAFETY: `event` is a valid event handle owned by `CancelInner`.
+            unsafe {
+                SetEvent(self.inner.event);
+            }
+        }
+        let handles = self
+            .inner
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for &h in handles.iter() {
+            // SAFETY: `h` is a live volume handle; `VolumeHandle::drop`
+            // unregisters `h` under this same mutex before calling
+            // `CloseHandle`, so `h` cannot be closed concurrently.
+            unsafe {
+                CancelIoEx(h, null());
+            }
+        }
+    }
+
+    /// Register `h` for `CancelIoEx` fan-out. Returns `false` if already
+    /// cancelled (without inserting).
+    fn register(&self, h: HANDLE) -> bool {
+        let mut handles = self
+            .inner
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.inner.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        handles.push(h);
+        true
+    }
+
+    /// Unregister `h` strictly before `CloseHandle`.
+    fn unregister(&self, h: HANDLE) {
+        let mut handles = self
+            .inner
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        handles.retain(|&entry| entry != h);
+    }
+
+    fn event_handle(&self) -> HANDLE {
+        self.inner.event
+    }
+}
+
 /// Open handle to one NTFS or ReFS volume (`\\.\X:`).
+///
+/// Opened with `FILE_FLAG_OVERLAPPED` so every `DeviceIoControl` can be
+/// cancelled promptly via [`CancelToken`] + `CancelIoEx` and waited to kernel
+/// completion with `GetOverlappedResult(..., TRUE)` before any stack/heap
+/// buffer or handle is released.
 #[derive(Debug)]
 pub struct VolumeHandle {
     handle: HANDLE,
+    io_event: HANDLE,
     letter: char,
     fs: FsKind,
     /// Packed id of the root directory, read at open (ReFS only; NTFS
     /// roots are recognised by MFT index 5).
     refs_root: Option<u64>,
+    cancel: Option<CancelToken>,
 }
 
-// SAFETY: the handle is owned by us (closed in `Drop`) and every
-// `DeviceIoControl` on it is synchronous (`OVERLAPPED` is null).
+// SAFETY: the volume handle and its private `io_event` are owned exclusively
+// by this struct (closed once in `Drop`), and every ioctl completes (or is
+// cancelled and drained via `GetOverlappedResult`) before returning.
 //
 // `Send` (without `Sync`) matches the SPEC section 7 design: one thread per
-// volume owns its `VolumeHandle`. Do not share `&VolumeHandle` across threads;
-// concurrent synchronous ioctls on one handle race on the driver cursor.
+// volume owns its `VolumeHandle`. Do not share `&VolumeHandle` across threads.
 unsafe impl Send for VolumeHandle {}
 
 impl Drop for VolumeHandle {
     fn drop(&mut self) {
-        // SAFETY: `handle` came from a successful `CreateFileW` and is closed
-        // exactly once here; `VolumeHandle` is not `Clone`, so no alias exists.
+        if let Some(ref cancel) = self.cancel {
+            // Unregister strictly BEFORE `CloseHandle` so no concurrent
+            // `CancelIoEx` can touch this handle after it closes.
+            cancel.unregister(self.handle);
+        }
+        // SAFETY: `handle` and `io_event` came from successful Win32 calls
+        // and are closed exactly once here on the owning thread.
         unsafe {
             CloseHandle(self.handle);
+            CloseHandle(self.io_event);
         }
     }
 }
@@ -361,20 +504,36 @@ impl VolumeHandle {
         s.encode_utf16().chain([0]).collect()
     }
 
-    /// Open `\\.\<letter>:` for synchronous journal I/O.
+    /// Open `\\.\<letter>:` for overlapped journal I/O.
     ///
     /// The handle is opened with `GENERIC_READ | GENERIC_WRITE` (rather than
     /// the SPEC's `GENERIC_READ` alone) so [`VolumeHandle::create_journal`]
     /// works on the same handle; enumeration itself only needs read access.
     /// Returns [`NtfsError::NotNtfs`] when the volume is neither NTFS nor ReFS.
     pub fn open(letter: char) -> Result<Self, NtfsError> {
+        Self::open_cancellable(letter, None)
+    }
+
+    /// Open `\\.\<letter>:` bound to an optional [`CancelToken`].
+    ///
+    /// Returns [`NtfsError::Cancelled`] immediately if `cancel` is already
+    /// triggered; otherwise every subsequent `DeviceIoControl` and ReFS walk
+    /// step observes `cancel` and aborts cleanly via `CancelIoEx` +
+    /// `GetOverlappedResult`.
+    pub fn open_cancellable(
+        letter: char,
+        cancel: Option<CancelToken>,
+    ) -> Result<Self, NtfsError> {
         if !letter.is_ascii_alphabetic() {
             return Err(NtfsError::Io(ERROR_INVALID_PARAMETER));
         }
+        if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(NtfsError::Cancelled);
+        }
         let letter = letter.to_ascii_uppercase();
         let path = Self::wide_nul(&format!(r"\\.\{letter}:"));
-        // SAFETY: `path` is NUL-terminated and lives through the call; all
-        // flag/size arguments are plain values; handle is checked below.
+        // SAFETY: `path` is NUL-terminated and lives through the call;
+        // `FILE_FLAG_OVERLAPPED` enables safe `CancelIoEx` cancellation.
         let handle = unsafe {
             CreateFileW(
                 path.as_ptr(),
@@ -382,7 +541,7 @@ impl VolumeHandle {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 null(),
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED,
                 null_mut(),
             )
         };
@@ -391,18 +550,115 @@ impl VolumeHandle {
             let code = unsafe { GetLastError() };
             return Err(map_win32_error(code));
         }
+        // SAFETY: manual-reset, initially nonsignaled, unnamed event.
+        let io_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if io_event.is_null() {
+            let code = unsafe { GetLastError() };
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(map_win32_error(code));
+        }
+        if let Some(ref token) = cancel {
+            if !token.register(handle) {
+                unsafe {
+                    CloseHandle(handle);
+                    CloseHandle(io_event);
+                }
+                return Err(NtfsError::Cancelled);
+            }
+        }
         let mut this = Self {
             handle,
+            io_event,
             letter,
             fs: FsKind::Ntfs,
             refs_root: None,
+            cancel,
         };
-        // `Drop` closes the handle on the early returns below.
+        // `Drop` unregisters and closes both handles on the early returns below.
         this.fs = crate::volume_fs(letter).ok_or(NtfsError::NotNtfs)?;
         if this.fs == FsKind::Refs {
             this.refs_root = Some(refs_root_frn(letter)?);
         }
         Ok(this)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+    }
+
+    /// Issue one overlapped `DeviceIoControl` and wait for completion or
+    /// cancellation.
+    ///
+    /// # Safety
+    /// `in_ptr` (if non-null) must be valid to read `in_len` bytes and
+    /// `out_ptr` (if non-null) must be valid to write `out_len` bytes for
+    /// the entire duration of this call. On cancellation this function always
+    /// drains the cancelled IRP via `GetOverlappedResult(..., TRUE)` before
+    /// returning, so the kernel never writes to caller buffers after return.
+    unsafe fn ioctl_overlapped(
+        &self,
+        code: u32,
+        in_ptr: *const std::ffi::c_void,
+        in_len: u32,
+        out_ptr: *mut std::ffi::c_void,
+        out_len: u32,
+    ) -> Result<u32, NtfsError> {
+        if self.is_cancelled() {
+            return Err(NtfsError::Cancelled);
+        }
+        ResetEvent(self.io_event);
+        let mut ov: OVERLAPPED = std::mem::zeroed();
+        ov.hEvent = self.io_event;
+        let mut returned = 0u32;
+        let ok = DeviceIoControl(
+            self.handle,
+            code,
+            in_ptr,
+            in_len,
+            out_ptr,
+            out_len,
+            &mut returned,
+            &mut ov,
+        );
+        if ok != 0 {
+            return Ok(returned);
+        }
+        let err = GetLastError();
+        if err == ERROR_OPERATION_ABORTED {
+            return Err(NtfsError::Cancelled);
+        }
+        if err != ERROR_IO_PENDING {
+            return Err(map_win32_error(err));
+        }
+        let wait = if let Some(ref cancel) = self.cancel {
+            let cancel_ev = cancel.event_handle();
+            if !cancel_ev.is_null() {
+                let handles = [self.io_event, cancel_ev];
+                WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE)
+            } else {
+                WaitForMultipleObjects(1, &self.io_event, 0, INFINITE)
+            }
+        } else {
+            WaitForMultipleObjects(1, &self.io_event, 0, INFINITE)
+        };
+        if wait == WAIT_OBJECT_0 + 1 {
+            // Cancel the pending IRP and WAIT for the kernel to finish
+            // unwinding it before releasing `ov` or caller buffers.
+            CancelIoEx(self.handle, &ov);
+            let _ = GetOverlappedResult(self.handle, &ov, &mut returned, 1);
+            return Err(NtfsError::Cancelled);
+        }
+        let res = GetOverlappedResult(self.handle, &ov, &mut returned, 1);
+        if res == 0 {
+            let err = GetLastError();
+            if err == ERROR_OPERATION_ABORTED {
+                return Err(NtfsError::Cancelled);
+            }
+            return Err(map_win32_error(err));
+        }
+        Ok(returned)
     }
 
     /// `FSCTL_QUERY_USN_JOURNAL`: journal identity + cursor state.
@@ -419,30 +675,18 @@ impl VolumeHandle {
             max_supported_major_version: 0,
         };
         let mut out_box = Box::new(out);
-        let mut returned = 0u32;
         // SAFETY: `out_box` is a valid 64-byte `repr(C)` buffer (60 wire bytes
-        // + 4 tail padding) matching the documented `USN_JOURNAL_DATA_V1`
-        // layout (compile-time size/offset asserts in `ffi.rs`); no input
-        // buffer; synchronous call (null overlapped). The buffer is
-        // zero-initialized, so a short (V0-sized) driver write leaves the
-        // version fields as 0 instead of garbage.
-        let ok = unsafe {
-            DeviceIoControl(
-                self.handle,
+        // + 4 tail padding) matching `USN_JOURNAL_DATA_V1` and lives through
+        // `ioctl_overlapped` (which waits for IRP completion even on cancel).
+        let returned = unsafe {
+            self.ioctl_overlapped(
                 FSCTL_QUERY_USN_JOURNAL,
                 null(),
                 0,
                 out_box.as_mut() as *mut UsnJournalDataV1 as *mut std::ffi::c_void,
                 size_of::<UsnJournalDataV1>() as u32,
-                &mut returned,
-                null_mut(),
-            )
+            )?
         };
-        if ok == 0 {
-            // SAFETY: `DeviceIoControl` just failed.
-            let code = unsafe { GetLastError() };
-            return Err(map_win32_error(code));
-        }
         let returned = returned as usize;
         if returned < USN_JOURNAL_DATA_V0_LEN {
             return Err(NtfsError::Io(
@@ -480,25 +724,16 @@ impl VolumeHandle {
             maximum_size: max,
             allocation_delta: delta,
         };
-        let mut returned = 0u32;
-        // SAFETY: `input` is a valid 16-byte `repr(C)` buffer (size asserted in
-        // `ffi.rs`); no output buffer; synchronous call.
-        let ok = unsafe {
-            DeviceIoControl(
-                self.handle,
+        // SAFETY: `input` is a valid 16-byte `repr(C)` buffer living through
+        // `ioctl_overlapped`.
+        unsafe {
+            self.ioctl_overlapped(
                 FSCTL_CREATE_USN_JOURNAL,
                 &input as *const CreateUsnJournalData as *const std::ffi::c_void,
                 size_of::<CreateUsnJournalData>() as u32,
                 null_mut(),
                 0,
-                &mut returned,
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            // SAFETY: `DeviceIoControl` just failed.
-            let code = unsafe { GetLastError() };
-            return Err(map_win32_error(code));
+            )?;
         }
         Ok(())
     }
@@ -562,33 +797,25 @@ impl VolumeHandle {
         let mut scratch_str = String::with_capacity(256);
         let mut aggregate = WalkCounts::default();
         loop {
-            let mut returned = 0u32;
-            // SAFETY: `input` is a valid 32-byte `repr(C)` buffer whose
-            // first 24 bytes are exactly `MftEnumDataV0` (layout asserted in
-            // `ffi.rs`), so passing either length is sound; `buffer` is a
-            // live 1 MiB output buffer with its length passed correctly;
-            // synchronous call.
-            let ok = unsafe {
-                DeviceIoControl(
-                    self.handle,
+            if self.is_cancelled() {
+                return Err(NtfsError::Cancelled);
+            }
+            // SAFETY: `input` (first 24 bytes = `MftEnumDataV0`) and `buffer`
+            // live through `ioctl_overlapped`, which drains any cancelled IRP
+            // before returning.
+            let returned = match unsafe {
+                self.ioctl_overlapped(
                     FSCTL_ENUM_USN_DATA,
                     &input as *const MftEnumDataV1 as *const std::ffi::c_void,
                     input_len,
                     buffer.as_mut_ptr() as *mut std::ffi::c_void,
                     buffer.len() as u32,
-                    &mut returned,
-                    null_mut(),
                 )
+            } {
+                Ok(n) => n as usize,
+                Err(NtfsError::Io(ERROR_HANDLE_EOF)) => break,
+                Err(e) => return Err(e),
             };
-            if ok == 0 {
-                // SAFETY: `DeviceIoControl` just failed.
-                let code = unsafe { GetLastError() };
-                if code == ERROR_HANDLE_EOF {
-                    break;
-                }
-                return Err(map_win32_error(code));
-            }
-            let returned = returned as usize;
             if returned < 8 {
                 break;
             }
@@ -659,6 +886,9 @@ impl VolumeHandle {
         let mut name = String::with_capacity(256);
         let (mut unopened, mut unpackable) = (0usize, 0usize);
         while let Some((path, dir_frn)) = stack.pop() {
+            if self.is_cancelled() {
+                return Err(NtfsError::Cancelled);
+            }
             let wide = Self::wide_nul(&path);
             // SAFETY: `wide` is NUL-terminated and outlives the call; backup
             // semantics is required to open a directory; checked below.
@@ -678,7 +908,12 @@ impl VolumeHandle {
                 continue;
             }
             let mut class = FileIdExtdDirectoryRestartInfo;
+            let mut cancelled = false;
             loop {
+                if self.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
                 // SAFETY: `dir` is an open directory handle; `buffer` is a
                 // live, 8-byte aligned buffer of `DIR_BUFFER_LEN` bytes.
                 let ok = unsafe {
@@ -735,6 +970,9 @@ impl VolumeHandle {
             unsafe {
                 CloseHandle(dir);
             }
+            if cancelled {
+                return Err(NtfsError::Cancelled);
+            }
         }
         if unopened > 0 || unpackable > 0 {
             tracing::warn!(
@@ -787,33 +1025,25 @@ impl VolumeHandle {
         let mut next_usn = from;
         let mut corrupt_total = 0usize;
         loop {
-            let mut returned = 0u32;
-            // SAFETY: `input` is a valid 48-byte `repr(C)` buffer whose
-            // first 40 bytes are exactly `ReadUsnJournalDataV0` (layout
-            // asserted in `ffi.rs`), so passing either length is sound;
-            // `buffer` is a live 1 MiB output buffer with its length passed
-            // correctly; synchronous call.
-            let ok = unsafe {
-                DeviceIoControl(
-                    self.handle,
+            if self.is_cancelled() {
+                return Err(NtfsError::Cancelled);
+            }
+            // SAFETY: `input` (first 40 bytes = `ReadUsnJournalDataV0`) and
+            // `buffer` live through `ioctl_overlapped`, which drains any
+            // cancelled IRP before returning.
+            let returned = match unsafe {
+                self.ioctl_overlapped(
                     FSCTL_READ_USN_JOURNAL,
                     &input as *const ReadUsnJournalDataV1 as *const std::ffi::c_void,
                     input_len,
                     buffer.as_mut_ptr() as *mut std::ffi::c_void,
                     buffer.len() as u32,
-                    &mut returned,
-                    null_mut(),
                 )
+            } {
+                Ok(n) => n as usize,
+                Err(NtfsError::Io(ERROR_HANDLE_EOF)) => break,
+                Err(e) => return Err(e),
             };
-            if ok == 0 {
-                // SAFETY: `DeviceIoControl` just failed.
-                let code = unsafe { GetLastError() };
-                if code == ERROR_HANDLE_EOF {
-                    break;
-                }
-                return Err(map_win32_error(code));
-            }
-            let returned = returned as usize;
             if returned < 8 {
                 break;
             }
@@ -1286,6 +1516,34 @@ mod tests {
         assert_eq!(counts.total, 1);
         assert_eq!(counts.corrupt, 0);
         assert_eq!(seen, [(11, 5, 0x10, "borrowed.txt".to_owned())]);
+    }
+
+    #[test]
+    fn cancel_token_pre_cancelled_aborts_open_immediately() {
+        let token = CancelToken::new();
+        assert!(!token.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
+        // Idempotent second cancel must not panic.
+        token.cancel();
+        assert_eq!(
+            VolumeHandle::open_cancellable('C', Some(token)).unwrap_err(),
+            NtfsError::Cancelled
+        );
+    }
+
+    #[test]
+    fn cancel_token_register_rejects_after_cancel_and_unregisters_cleanly() {
+        let token = CancelToken::new();
+        // Use a harmless real Win32 event handle so CancelIoEx (if reached)
+        // never touches an invalid handle.
+        let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+        assert!(!ev.is_null());
+        assert!(token.register(ev));
+        token.unregister(ev);
+        token.cancel();
+        assert!(!token.register(ev));
+        unsafe { CloseHandle(ev) };
     }
 
     #[test]

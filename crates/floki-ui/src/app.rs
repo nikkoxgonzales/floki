@@ -33,9 +33,9 @@ use crate::{actions, menu, startup, tray};
 use floki_mcp::{McpConfig, McpServer, PipeBackend};
 
 /// Result row height.
-const ROW_HEIGHT: f32 = 28.0;
+const ROW_HEIGHT: f32 = 29.0;
 /// Column header height.
-const HEADER_HEIGHT: f32 = 26.0;
+const HEADER_HEIGHT: f32 = 28.0;
 /// Left/right padding of the list, header, and query line.
 const PAD: f32 = 14.0;
 /// Keyboard page step until the list has been laid out once.
@@ -103,12 +103,175 @@ const SYNTAX_HELP: [(&str, &str); 11] = [
     ("regex:^v\\d+\\.log$", "a regular expression"),
 ];
 
+/// Quick-filter preset in the strip below the query bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum QuickFilter {
+    #[default]
+    All,
+    Files,
+    Folders,
+    Docs,
+    Code,
+    Media,
+}
+
+impl QuickFilter {
+    const ALL: [QuickFilter; 6] = [
+        QuickFilter::All,
+        QuickFilter::Files,
+        QuickFilter::Folders,
+        QuickFilter::Docs,
+        QuickFilter::Code,
+        QuickFilter::Media,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            QuickFilter::All => "All",
+            QuickFilter::Files => "Files",
+            QuickFilter::Folders => "Folders",
+            QuickFilter::Docs => "Docs",
+            QuickFilter::Code => "Code",
+            QuickFilter::Media => "Media",
+        }
+    }
+
+    fn query_prefix(self) -> &'static str {
+        match self {
+            QuickFilter::All => "",
+            QuickFilter::Files => "file:",
+            QuickFilter::Folders => "folder:",
+            QuickFilter::Docs => "ext:pdf;doc;docx;txt;md;xls;xlsx;ppt;pptx;csv;rtf",
+            QuickFilter::Code => "ext:rs;ts;tsx;js;jsx;py;go;c;cpp;h;hpp;cs;java;toml;json;yaml;yml;html;css;sql;ps1;sh",
+            QuickFilter::Media => "ext:png;jpg;jpeg;gif;webp;svg;mp4;mkv;mov;avi;mp3;wav;flac;ogg",
+        }
+    }
+}
+
+/// Compose the user's raw query with active quick-filter and modifier toggles.
+fn compose_query(raw: &str, filter: QuickFilter, match_case: bool, use_regex: bool) -> String {
+    let trimmed = raw.trim();
+    let prefix = filter.query_prefix();
+    if trimmed.is_empty() && prefix.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !prefix.is_empty() {
+        parts.push(prefix.to_owned());
+    }
+    if !trimmed.is_empty() {
+        if use_regex {
+            let pfx = if match_case { "case:regex:" } else { "regex:" };
+            if trimmed.starts_with("regex:") || trimmed.starts_with("case:regex:") {
+                parts.push(trimmed.to_owned());
+            } else {
+                parts.push(format!("{pfx}{trimmed}"));
+            }
+        } else if match_case {
+            for tok in trimmed.split_whitespace() {
+                let lower = tok.to_ascii_lowercase();
+                if lower.starts_with("case:")
+                    || lower.starts_with("ext:")
+                    || lower == "file:"
+                    || lower == "folder:"
+                    || tok == "|"
+                {
+                    parts.push(tok.to_owned());
+                } else if let Some(rest) = tok.strip_prefix('!') {
+                    parts.push(format!("!case:{rest}"));
+                } else {
+                    parts.push(format!("case:{tok}"));
+                }
+            }
+        } else {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    parts.join(" ")
+}
+
+/// Cached content for the optional inline preview pane (`Alt+P`).
+#[derive(Debug, Clone)]
+enum PreviewBody {
+    Text { content: String, truncated: bool },
+    Directory { entries: Vec<(String, bool)>, total: usize },
+    Binary { hex_preview: String, byte_len: u64 },
+    Unavailable(String),
+}
+
+fn load_preview(path: &str, is_dir: bool) -> PreviewBody {
+    use std::io::Read;
+    const MAX_TEXT: usize = 32 * 1024;
+    const MAX_DIR_ITEMS: usize = 80;
+    if is_dir {
+        match std::fs::read_dir(path) {
+            Ok(rd) => {
+                let mut entries: Vec<(String, bool)> = Vec::new();
+                let mut total = 0usize;
+                for item in rd.flatten() {
+                    total += 1;
+                    if entries.len() < MAX_DIR_ITEMS {
+                        let name = item.file_name().to_string_lossy().into_owned();
+                        let dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                        entries.push((name, dir));
+                    }
+                }
+                entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+                PreviewBody::Directory { entries, total }
+            }
+            Err(e) => PreviewBody::Unavailable(format!("Cannot read folder: {e}")),
+        }
+    } else {
+        let meta_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) => return PreviewBody::Unavailable(format!("Preview unavailable: {e}")),
+        };
+        let mut buf = Vec::with_capacity(MAX_TEXT.min(meta_len as usize) + 1);
+        if let Err(e) = file.by_ref().take((MAX_TEXT + 1) as u64).read_to_end(&mut buf) {
+            return PreviewBody::Unavailable(format!("Cannot read file: {e}"));
+        }
+        let truncated = buf.len() > MAX_TEXT;
+        if truncated {
+            buf.truncate(MAX_TEXT);
+        }
+        // Treat as text if valid UTF-8 with no NUL bytes in the sampled prefix.
+        let sample = &buf[..buf.len().min(4096)];
+        if !sample.contains(&0) {
+            if let Ok(s) = String::from_utf8(buf.clone()) {
+                return PreviewBody::Text { content: s, truncated };
+            }
+        }
+        // Compact hex + ASCII header preview for binary files.
+        let mut hex = String::new();
+        let head = &buf[..buf.len().min(192)];
+        for (row, chunk) in head.chunks(16).enumerate() {
+            use std::fmt::Write;
+            let _ = write!(hex, "{:04x}  ", row * 16);
+            for b in chunk {
+                let _ = write!(hex, "{b:02x} ");
+            }
+            for _ in chunk.len()..16 {
+                hex.push_str("   ");
+            }
+            hex.push(' ');
+            for &b in chunk {
+                let ch = if (0x20..=0x7e).contains(&b) { b as char } else { '.' };
+                hex.push(ch);
+            }
+            hex.push('\n');
+        }
+        PreviewBody::Binary { hex_preview: hex, byte_len: meta_len }
+    }
+}
+
 /// Help window: keyboard shortcuts.
-const SHORTCUT_HELP: [(&str, &str); 11] = [
+const SHORTCUT_HELP: [(&str, &str); 12] = [
     (HOTKEY_TEXT, "show or hide Floki from anywhere"),
     ("Enter", "open the selected result"),
     ("Ctrl+Enter", "show it in Explorer"),
     ("Ctrl+C", "copy its full path"),
+    ("Alt+P", "toggle the file preview pane"),
     ("Del", "move it to the Recycle Bin"),
     ("Shift+F10", "more actions for it"),
     ("Up, Down, PgUp, PgDn, Home, End", "move the selection"),
@@ -201,21 +364,23 @@ fn header_click(cur: Sort, asc: Sort, desc: Sort) -> Sort {
 }
 
 /// Split a row into the Name, Folder, Size, and date column rects.
-fn column_rects(row: egui::Rect) -> [egui::Rect; 4] {
+fn column_rects(row: egui::Rect, name_frac: f32, size_w: f32, date_w: f32) -> [egui::Rect; 4] {
     const GAP: f32 = 16.0;
-    const SIZE_W: f32 = 76.0;
-    const DATE_W: f32 = 124.0;
     let inner = row.shrink2(egui::vec2(PAD, 0.0));
-    let flexible = (inner.width() - SIZE_W - DATE_W - 3.0 * GAP).max(0.0);
-    let name_w = (flexible * 0.45).clamp(flexible.min(200.0), 560.0);
-    let folder_w = flexible - name_w;
+    let sw = size_w.clamp(56.0, 160.0);
+    let dw = date_w.clamp(96.0, 210.0);
+    let flexible = (inner.width() - sw - dw - 3.0 * GAP).max(0.0);
+    let min_name = flexible.min(160.0);
+    let max_name = (flexible - 120.0).max(min_name);
+    let name_w = (flexible * name_frac.clamp(0.20, 0.72)).clamp(min_name, max_name);
+    let folder_w = (flexible - name_w).max(0.0);
     let mut x = inner.left();
     let mut take = |w: f32| {
         let r = egui::Rect::from_x_y_ranges(x..=x + w, row.y_range());
         x += w + GAP;
         r
     };
-    [take(name_w), take(folder_w), take(SIZE_W), take(DATE_W)]
+    [take(name_w), take(folder_w), take(sw), take(dw)]
 }
 
 /// One line of text elided with `…` past `max_w`.
@@ -248,13 +413,16 @@ fn paint_band(
     p: Palette,
     selected: bool,
     hovered: bool,
+    odd: bool,
 ) {
     if selected {
         painter.rect_filled(rect, 0.0, p.band);
-        let edge = egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height()));
+        let edge = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height()));
         painter.rect_filled(edge, 0.0, p.lantern);
     } else if hovered {
         painter.rect_filled(rect, 0.0, p.raised);
+    } else if odd {
+        painter.rect_filled(rect, 0.0, p.base.lerp_to_gamma(p.raised, 0.45));
     }
 }
 
@@ -414,6 +582,20 @@ pub struct FlokiApp {
     mcp_error: Option<String>,
     /// Show the start of the token in clear text.
     mcp_reveal: bool,
+    /// Active quick-filter chip below the query bar.
+    quick_filter: QuickFilter,
+    /// Case-sensitive quick toggle.
+    match_case: bool,
+    /// Regex quick toggle.
+    use_regex: bool,
+    /// Draggable column widths (Name fraction of flexible width, Size px, Date px).
+    name_col_frac: f32,
+    size_col_w: f32,
+    date_col_w: f32,
+    /// Optional inline preview side pane (`Alt+P`).
+    preview_open: bool,
+    /// Cached preview `(full_path, body)` for the currently selected item.
+    preview_cache: Option<(String, PreviewBody)>,
 }
 
 impl FlokiApp {
@@ -509,7 +691,25 @@ impl FlokiApp {
             mcp_server: None,
             mcp_error: None,
             mcp_reveal: false,
+            quick_filter: QuickFilter::All,
+            match_case: false,
+            use_regex: false,
+            name_col_frac: 0.42,
+            size_col_w: 82.0,
+            date_col_w: 132.0,
+            preview_open: false,
+            preview_cache: None,
         }
+    }
+
+    /// Effective query sent to the indexer (user query + quick-filter strip).
+    fn effective_query(&self) -> String {
+        compose_query(&self.query, self.quick_filter, self.match_case, self.use_regex)
+    }
+
+    /// True when either the query box or a category quick-filter is active.
+    fn has_active_search(&self) -> bool {
+        !self.effective_query().is_empty()
     }
 
     /// Adopt saved MCP settings at launch (starts the server when enabled).
@@ -581,7 +781,8 @@ impl FlokiApp {
         self.search_seq += 1;
         self.last_edit = None;
         self.page_pending = false;
-        if self.query.trim().is_empty() {
+        let effective = self.effective_query();
+        if effective.is_empty() {
             // No query: show the start screen, not the last result set.
             self.hits.clear();
             self.meta_asked.clear();
@@ -601,7 +802,7 @@ impl FlokiApp {
         self.pending_search = Some(Instant::now());
         let _ = self.worker.tx.send(ToWorker::Search {
             seq: self.search_seq,
-            query: self.query.clone(),
+            query: effective,
             sort: self.sort,
             client_id: self.client_id,
             offset: 0,
@@ -625,7 +826,7 @@ impl FlokiApp {
         self.page_pending = true;
         let _ = self.worker.tx.send(ToWorker::Search {
             seq: self.search_seq,
-            query: self.query.clone(),
+            query: self.effective_query(),
             sort: self.shown_sort,
             client_id: self.client_id,
             offset: u32::try_from(self.hits.len()).unwrap_or(u32::MAX),
@@ -832,6 +1033,20 @@ impl FlokiApp {
                 }
             }
         });
+        if ui
+            .add(
+                egui::Button::new(if self.preview_open {
+                    "Hide preview pane"
+                } else {
+                    "Show preview pane"
+                })
+                .shortcut_text("Alt+P"),
+            )
+            .clicked()
+        {
+            self.preview_open = !self.preview_open;
+            ui.close();
+        }
         ui.menu_button("Theme", |ui| {
             for mode in THEMES {
                 if ui.radio(self.theme == mode, mode.label()).clicked() {
@@ -1810,217 +2025,455 @@ impl FlokiApp {
 
     /// Shown instead of results while no indexer answers.
     fn down_panel(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let top = (ui.available_height() * 0.2).clamp(24.0, 140.0);
+        let top = (ui.available_height() * 0.16).clamp(24.0, 120.0);
         ui.add_space(top);
-        centered_column(ui, 440.0, |ui| {
-            ui.label(
-                RichText::new("The indexer isn't running")
-                    .family(theme::semibold())
-                    .size(theme::QUERY_SIZE),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Floki searches through a background indexer. It reads each drive's \
-                     change journal, which needs administrator rights.",
-                )
-                .color(p.muted),
-            );
-            ui.add_space(18.0);
-            let task = self.autostart_installed();
-            if self.launch_pending {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Starting the indexer…");
-                });
-            } else {
-                let start = ui
-                    .add(
-                        egui::Button::new(RichText::new("Start the indexer").color(p.base))
-                            .fill(p.lantern)
-                            .min_size(egui::vec2(0.0, 32.0)),
-                    )
-                    .on_hover_text(if task == Some(true) {
-                        "Starts through the sign-in task, with no prompt"
-                    } else {
-                        "Asks for administrator permission"
+        centered_column(ui, 490.0, |ui| {
+            egui::Frame::new()
+                .fill(p.raised)
+                .stroke(egui::Stroke::new(1.0, p.rule))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(24))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 4.0, p.lantern);
+                        ui.label(
+                            RichText::new("INDEXER OFFLINE")
+                                .size(11.0)
+                                .family(theme::semibold())
+                                .color(p.lantern),
+                        );
                     });
-                if start.clicked() {
-                    self.start_owned_indexer();
-                }
-                if task == Some(false) {
-                    ui.add_space(14.0);
-                    if ui
-                        .add(
-                            egui::Button::new("Start it at every sign-in")
-                                .min_size(egui::vec2(0.0, 30.0)),
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("The Floki indexer isn't running")
+                            .family(theme::semibold())
+                            .size(20.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Floki reads each NTFS drive's Master File Table through a lightweight \
+                             background service (64 B/file, sub-10 ms queries). Starting it needs \
+                             administrator permission once.",
                         )
+                        .color(p.muted),
+                    );
+                    ui.add_space(18.0);
+                    let task = self.autostart_installed();
+                    if self.launch_pending {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Starting the indexer…");
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            let start = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Start the indexer")
+                                            .family(theme::semibold())
+                                            .color(p.base),
+                                    )
+                                    .fill(p.lantern)
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .min_size(egui::vec2(0.0, 34.0)),
+                                )
+                                .on_hover_text(if task == Some(true) {
+                                    "Starts through the sign-in task, with no prompt"
+                                } else {
+                                    "Asks for administrator permission"
+                                });
+                            if start.clicked() {
+                                self.start_owned_indexer();
+                            }
+                            if task == Some(false)
+                                && ui
+                                    .add(
+                                        egui::Button::new("Install at sign-in")
+                                            .corner_radius(egui::CornerRadius::same(6))
+                                            .min_size(egui::vec2(0.0, 34.0)),
+                                    )
+                                    .on_hover_text(
+                                        "Asks for administrator permission once; afterwards Floki starts with Windows with no UAC prompts",
+                                    )
+                                    .clicked()
+                            {
+                                self.set_indexer_autostart(true);
+                            }
+                        });
+                        if task == Some(false) {
+                            ui.add_space(6.0);
+                            caption(
+                                ui,
+                                "Tip: Install at sign-in approves elevation once so future launches never show UAC.",
+                            );
+                        }
+                    }
+                    if self.launch_declined {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(
+                                "Administrator permission was declined, so the indexer didn't start.",
+                            )
+                            .color(p.muted),
+                        );
+                    }
+                    if let Some(e) = &self.elevate_error {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(e).color(p.error));
+                    }
+                    ui.add_space(16.0);
+                    let toggle = if self.show_down_details {
+                        "Hide connection details"
+                    } else {
+                        "Connection details"
+                    };
+                    if ui
+                        .link(RichText::new(toggle).small().color(p.lantern))
                         .clicked()
                     {
-                        self.set_indexer_autostart(true);
+                        self.show_down_details = !self.show_down_details;
                     }
-                    ui.add_space(2.0);
-                    caption(
-                        ui,
-                        "Asks for administrator permission once. After that the indexer \
-                         starts with Windows and never prompts again.",
-                    );
-                }
-            }
-            if self.launch_declined {
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(
-                        "Administrator permission was declined, so the indexer didn't start.",
-                    )
-                    .color(p.muted),
-                );
-            }
-            if let Some(e) = &self.elevate_error {
-                ui.add_space(10.0);
-                ui.label(RichText::new(e).color(p.error));
-            }
-            ui.add_space(20.0);
-            let toggle = if self.show_down_details {
-                "Hide details"
-            } else {
-                "Details"
-            };
-            if ui
-                .link(RichText::new(toggle).small().color(p.lantern))
-                .clicked()
-            {
-                self.show_down_details = !self.show_down_details;
-            }
-            if self.show_down_details {
-                let detail = match &self.status_error {
-                    Some(e) => format!("{}: {e}", pipe_name()),
-                    None => format!("{}: did not answer", pipe_name()),
-                };
-                caption(ui, &detail);
-                caption(
-                    ui,
-                    &format!("Checking again every {}s.", RECONNECT_POLL.as_secs()),
-                );
-            }
+                    if self.show_down_details {
+                        ui.add_space(4.0);
+                        let detail = match &self.status_error {
+                            Some(e) => format!("{}: {e}", pipe_name()),
+                            None => format!("{}: did not answer", pipe_name()),
+                        };
+                        caption(ui, &detail);
+                        caption(
+                            ui,
+                            &format!("Checking again every {}s.", RECONNECT_POLL.as_secs()),
+                        );
+                    }
+                });
         });
     }
 
-    /// Query line: the oversized search field, then the match count, a
-    /// clear button, and the `⋯` menu at the right edge. Returns the
-    /// field's id.
+    /// Query bar: rounded pill input with focus ring, embedded search icon,
+    /// match-count badge, clear button, plus preview toggle and `⋯` menu.
     fn query_line(&mut self, ui: &mut egui::Ui, p: Palette) -> egui::Id {
         let frame = egui::Frame::new()
             .fill(p.base)
-            .inner_margin(egui::Margin::symmetric(PAD as i8, 10));
+            .inner_margin(egui::Margin {
+                left: PAD as i8,
+                right: PAD as i8,
+                top: 10,
+                bottom: 6,
+            });
+        let search_id_mem = ui.id().with("query-input");
+        let was_focused = ui.ctx().memory(|m| m.has_focus(search_id_mem));
         Panel::top("query")
             .frame(frame)
+            .show_separator_line(false)
             .show(ui, |ui| {
+                let mut resp_id = search_id_mem;
                 ui.horizontal(|ui| {
-                    const RIGHT_W: f32 = 200.0;
-                    let edit_w = (ui.available_width() - RIGHT_W).max(160.0);
-                    let edit = TextEdit::singleline(&mut self.query)
-                        .frame(egui::Frame::NONE)
-                        .font(FontId::new(theme::QUERY_SIZE, theme::semibold()))
-                        .hint_text(
-                            RichText::new("Search files and folders")
-                                .size(theme::QUERY_SIZE)
-                                .color(p.muted),
-                        )
-                        .margin(egui::Margin::ZERO)
-                        .desired_width(edit_w);
-                    let resp = ui.add_sized(egui::vec2(edit_w, 34.0), edit);
-                    if self.focus_search {
-                        resp.request_focus();
-                        self.focus_search = false;
-                    }
-                    if resp.changed() {
-                        self.last_edit = Some(Instant::now());
-                    }
+                    const OUTER_RIGHT_W: f32 = 72.0;
+                    let pill_w = (ui.available_width() - OUTER_RIGHT_W).max(220.0);
+                    let border = if was_focused {
+                        egui::Stroke::new(1.5, p.lantern)
+                    } else {
+                        egui::Stroke::new(1.0, p.edge)
+                    };
+                    egui::Frame::new()
+                        .fill(p.raised)
+                        .stroke(border)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.set_width((pill_w - 22.0).max(180.0));
+                            ui.set_min_height(30.0);
+                            ui.horizontal(|ui| {
+                                let (icon_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(20.0, 28.0),
+                                    egui::Sense::hover(),
+                                );
+                                let icon_color = if was_focused { p.lantern } else { p.muted };
+                                theme::paint_search_icon(ui.painter(), icon_rect, icon_color);
+                                let has_active = self.has_active_search();
+                                let right_reserve = if has_active { 140.0 } else { 8.0 };
+                                let edit_w = (ui.available_width() - right_reserve).max(120.0);
+                                let edit = TextEdit::singleline(&mut self.query)
+                                    .id(search_id_mem)
+                                    .frame(egui::Frame::NONE)
+                                    .font(FontId::new(theme::QUERY_SIZE, theme::semibold()))
+                                    .hint_text(
+                                        RichText::new("Search files, folders, or ext:rs path:src")
+                                            .size(theme::QUERY_SIZE - 1.0)
+                                            .color(p.muted),
+                                    )
+                                    .margin(egui::Margin::ZERO)
+                                    .desired_width(edit_w);
+                                let resp = ui.add_sized(egui::vec2(edit_w, 28.0), edit);
+                                resp_id = resp.id;
+                                if self.focus_search {
+                                    resp.request_focus();
+                                    self.focus_search = false;
+                                }
+                                if resp.changed() {
+                                    self.last_edit = Some(Instant::now());
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if (!self.query.is_empty() || self.quick_filter != QuickFilter::All)
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("×").size(16.0).color(p.muted),
+                                                )
+                                                .frame_when_inactive(false)
+                                                .min_size(egui::vec2(22.0, 22.0)),
+                                            )
+                                            .on_hover_text("Clear search (Esc)")
+                                            .clicked()
+                                    {
+                                        self.query.clear();
+                                        self.quick_filter = QuickFilter::All;
+                                        self.request_search();
+                                        self.focus_search = true;
+                                    }
+                                    if has_active {
+                                        let badge_text = if self.searching() {
+                                            "Searching…".to_owned()
+                                        } else {
+                                            model::match_count_text(self.total)
+                                        };
+                                        egui::Frame::new()
+                                            .fill(p.band)
+                                            .corner_radius(egui::CornerRadius::same(10))
+                                            .inner_margin(egui::Margin::symmetric(8, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(badge_text)
+                                                        .size(theme::SMALL_SIZE - 0.5)
+                                                        .color(p.muted),
+                                                );
+                                            });
+                                    }
+                                });
+                            });
+                        });
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let dots = menu_dots(ui, p);
                         egui::Popup::menu(&dots).show(|ui| self.main_menu(ui));
-                        if !self.query.is_empty()
-                            && ui
-                                .add(
-                                    egui::Button::new(RichText::new("×").size(18.0).color(p.muted))
-                                        .frame_when_inactive(false),
-                                )
-                                .on_hover_text("Clear (Esc)")
-                                .clicked()
-                        {
-                            self.query.clear();
-                            self.request_search();
-                            self.focus_search = true;
+                        let (prev_rect, prev_resp) = ui.allocate_exact_size(
+                            egui::vec2(28.0, 28.0),
+                            egui::Sense::click(),
+                        );
+                        if self.preview_open || prev_resp.hovered() {
+                            let fill = if self.preview_open {
+                                p.lantern.gamma_multiply(0.18)
+                            } else {
+                                p.band
+                            };
+                            ui.painter().rect_filled(prev_rect, egui::CornerRadius::same(5), fill);
                         }
-                        let count = if self.query.trim().is_empty() {
-                            String::new()
-                        } else if self.searching() {
-                            "Searching…".to_owned()
+                        let prev_color = if self.preview_open {
+                            p.lantern
+                        } else if prev_resp.hovered() {
+                            p.text
                         } else {
-                            model::match_count_text(self.total)
+                            p.muted
                         };
-                        ui.label(RichText::new(count).color(p.muted));
+                        theme::paint_preview_icon(ui.painter(), prev_rect, prev_color, self.preview_open);
+                        if prev_resp
+                            .on_hover_text("Toggle preview pane (Alt+P)")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.preview_open = !self.preview_open;
+                        }
                     });
-                    resp.id
-                })
-                .inner
+                });
+                resp_id
             })
             .inner
     }
 
-    /// Start screen: what is searchable, and example queries to click.
-    fn start_screen(&mut self, ui: &mut egui::Ui, p: Palette) {
-        ui.add_space(28.0);
-        let scope = match &self.status {
-            Some(s) => {
-                let drives: Vec<String> = s
-                    .volumes
-                    .iter()
-                    .filter(|v| v.enabled)
-                    .map(|v| format!("{}:", v.letter))
-                    .collect();
-                format!(
-                    "Search {} files on {}",
-                    model::format_count(s.entries),
-                    drives.join(" ")
-                )
-            }
-            None => "Connecting to the indexer…".to_owned(),
-        };
-        let mut picked = None;
-        ui.horizontal(|ui| {
-            ui.add_space(PAD);
-            ui.vertical(|ui| {
-                ui.label(RichText::new(scope).size(18.0));
-                ui.add_space(14.0);
-                egui::Grid::new("examples")
-                    .num_columns(2)
-                    .spacing([20.0, 8.0])
-                    .show(ui, |ui| {
-                        for (q, what) in EXAMPLES {
-                            if ui
-                                .add(
-                                    egui::Label::new(RichText::new(q).color(p.lantern))
-                                        .sense(egui::Sense::click()),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                picked = Some(q);
-                            }
-                            ui.label(RichText::new(what).color(p.muted));
-                            ui.end_row();
+    /// Slim quick-filter strip below the query bar.
+    fn filter_strip(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let dark = ui.ctx().theme() == egui::Theme::Dark;
+        let frame = egui::Frame::new()
+            .fill(p.base)
+            .inner_margin(egui::Margin {
+                left: PAD as i8,
+                right: PAD as i8,
+                top: 0,
+                bottom: 8,
+            });
+        Panel::top("filters")
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for filter in QuickFilter::ALL {
+                        let active = self.quick_filter == filter;
+                        if filter_chip(ui, filter.label(), active, p, dark).clicked() && !active {
+                            self.quick_filter = filter;
+                            changed = true;
                         }
-                    });
-                ui.add_space(14.0);
-                if ui.link("All search syntax and shortcuts").clicked() {
-                    self.help_open = true;
+                    }
+                    ui.add_space(4.0);
+                    let (sep_r, _) = ui.allocate_exact_size(egui::vec2(1.0, 16.0), egui::Sense::hover());
+                    ui.painter().vline(sep_r.center().x, sep_r.y_range(), egui::Stroke::new(1.0, p.rule));
+                    ui.add_space(4.0);
+                    if filter_chip(ui, "Aa Case", self.match_case, p, dark)
+                        .on_hover_text("Match case (case:)")
+                        .clicked()
+                    {
+                        self.match_case = !self.match_case;
+                        changed = true;
+                    }
+                    if filter_chip(ui, ".* Regex", self.use_regex, p, dark)
+                        .on_hover_text("Regular expression (regex:)")
+                        .clicked()
+                    {
+                        self.use_regex = !self.use_regex;
+                        changed = true;
+                    }
+                });
+                let bottom_y = ui.max_rect().bottom() + 7.5;
+                ui.painter().hline(
+                    (ui.max_rect().left() - PAD)..=(ui.max_rect().right() + PAD),
+                    bottom_y,
+                    egui::Stroke::new(1.0, p.rule),
+                );
+                if changed {
+                    self.request_search();
                 }
             });
+    }
+
+    /// Start screen: centered card with indexed drive pills and clickable query chips.
+    fn start_screen(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let dark = ui.ctx().theme() == egui::Theme::Dark;
+        let top = (ui.available_height() * 0.12).clamp(20.0, 90.0);
+        ui.add_space(top);
+        let mut picked: Option<String> = None;
+        centered_column(ui, 560.0, |ui| {
+            egui::Frame::new()
+                .fill(p.raised)
+                .stroke(egui::Stroke::new(1.0, p.rule))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(24))
+                .show(ui, |ui| {
+                    let heading = match &self.status {
+                        Some(s) => format!(
+                            "Search {} files instantly",
+                            model::format_count(s.entries)
+                        ),
+                        None => "Connecting to the indexer…".to_owned(),
+                    };
+                    ui.label(
+                        RichText::new(heading)
+                            .family(theme::semibold())
+                            .size(19.0),
+                    );
+                    if let Some(s) = &self.status {
+                        if !s.volumes.is_empty() {
+                            ui.add_space(12.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                                for v in &s.volumes {
+                                    let dot_color = if v.enabled && v.live {
+                                        theme::live_green(dark)
+                                    } else if v.enabled {
+                                        p.lantern
+                                    } else {
+                                        p.muted
+                                    };
+                                    let pill_text = format!(
+                                        "{}:  {}",
+                                        v.letter,
+                                        model::format_count(v.entries)
+                                    );
+                                    let resp = egui::Frame::new()
+                                        .fill(p.base)
+                                        .stroke(egui::Stroke::new(1.0, p.rule))
+                                        .corner_radius(egui::CornerRadius::same(12))
+                                        .inner_margin(egui::Margin::symmetric(10, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let (dr, _) = ui.allocate_exact_size(
+                                                    egui::vec2(7.0, 12.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(dr.center(), 3.2, dot_color);
+                                                ui.label(
+                                                    RichText::new(pill_text)
+                                                        .size(theme::SMALL_SIZE)
+                                                        .color(if v.enabled { p.text } else { p.muted }),
+                                                );
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!("Filter results to {}:\\", v.letter));
+                                    if resp.clicked() {
+                                        picked = Some(format!("path:{}:\\ ", v.letter));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    ui.add_space(18.0);
+                    ui.label(
+                        RichText::new("TRY A QUERY")
+                            .size(11.0)
+                            .family(theme::semibold())
+                            .color(p.muted),
+                    );
+                    ui.add_space(8.0);
+                    egui::Grid::new("examples")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            for (q, what) in EXAMPLES {
+                                let chip = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(q)
+                                                .size(theme::SMALL_SIZE + 0.5)
+                                                .family(theme::semibold())
+                                                .color(p.lantern),
+                                        )
+                                        .fill(p.base)
+                                        .stroke(egui::Stroke::new(1.0, p.rule))
+                                        .corner_radius(egui::CornerRadius::same(6)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if chip.clicked() {
+                                    picked = Some(q.to_owned());
+                                }
+                                ui.label(RichText::new(what).size(theme::SMALL_SIZE + 0.5).color(p.muted));
+                                ui.end_row();
+                            }
+                        });
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .link(RichText::new("All syntax & shortcuts (F1)").size(theme::SMALL_SIZE).color(p.lantern))
+                            .clicked()
+                        {
+                            self.help_open = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("Alt+P preview  ·  Ctrl+Alt+Space toggle")
+                                    .size(theme::SMALL_SIZE)
+                                    .color(p.muted),
+                            );
+                        });
+                    });
+                });
         });
         if let Some(q) = picked {
-            q.clone_into(&mut self.query);
+            self.query = q;
             self.request_search();
             self.focus_search = true;
         }
@@ -2075,12 +2528,13 @@ impl FlokiApp {
             egui::Sense::hover(),
         );
         let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, p.raised);
         painter.hline(
             rect.x_range(),
             rect.bottom() - 0.5,
             egui::Stroke::new(1.0, p.rule),
         );
-        let cols = column_rects(rect);
+        let cols = column_rects(rect, self.name_col_frac, self.size_col_w, self.date_col_w);
         let date = DateColumn::for_sort(self.sort);
         let (date_asc, date_desc) = date.sorts();
         let headers = [
@@ -2104,7 +2558,12 @@ impl FlokiApp {
                     self.set_sort(header_click(self.sort, asc, desc));
                 }
             }
-            let job = one_line(title, theme::SMALL_SIZE, color, cell.width() - 12.0);
+            let mut job = one_line(title, theme::SMALL_SIZE, color, cell.width() - 12.0);
+            if active {
+                if let Some(sec) = job.sections.first_mut() {
+                    sec.format.font_id = FontId::new(theme::SMALL_SIZE, theme::semibold());
+                }
+            }
             let galley = painter.layout_job(job);
             let w = galley.size().x;
             let x = if right { cell.right() - w } else { cell.left() };
@@ -2118,6 +2577,35 @@ impl FlokiApp {
                     desc,
                     p.lantern,
                 );
+            }
+        }
+        // Draggable column dividers between Name|Folder, Folder|Size, Size|Date.
+        let inner_w = (rect.width() - 2.0 * PAD - self.size_col_w - self.date_col_w - 48.0).max(1.0);
+        for sep_idx in 0..3 {
+            let mid_x = (cols[sep_idx].right() + cols[sep_idx + 1].left()) * 0.5;
+            let hit_rect = egui::Rect::from_center_size(
+                egui::pos2(mid_x, rect.center().y),
+                egui::vec2(10.0, rect.height()),
+            );
+            let resp = ui
+                .interact(hit_rect, ui.id().with(("col-sep", sep_idx)), egui::Sense::drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            let line_color = if resp.dragged() {
+                p.lantern
+            } else if resp.hovered() {
+                p.edge
+            } else {
+                p.rule
+            };
+            painter.vline(mid_x, (rect.top() + 5.0)..=(rect.bottom() - 5.0), egui::Stroke::new(1.0, line_color));
+            if resp.dragged() {
+                let dx = resp.drag_delta().x;
+                match sep_idx {
+                    0 => self.name_col_frac = (self.name_col_frac + dx / inner_w).clamp(0.20, 0.72),
+                    1 => self.size_col_w = (self.size_col_w - dx).clamp(56.0, 160.0),
+                    2 => self.date_col_w = (self.date_col_w - dx).clamp(96.0, 210.0),
+                    _ => {}
+                }
             }
         }
     }
@@ -2157,19 +2645,17 @@ impl FlokiApp {
                 }
                 let sel = Some(idx) == self.selected;
                 let painter = ui.painter_at(rect);
-                paint_band(&painter, rect, p, sel, resp.hovered());
-                let cols = column_rects(rect);
+                paint_band(&painter, rect, p, sel, resp.hovered(), idx % 2 == 1);
+                let dark = ui.ctx().theme() == egui::Theme::Dark;
+                let cols = column_rects(rect, self.name_col_frac, self.size_col_w, self.date_col_w);
                 let icon = egui::Rect::from_center_size(
-                    egui::pos2(cols[0].left() + 7.0, rect.center().y),
-                    egui::vec2(14.0, 14.0),
+                    egui::pos2(cols[0].left() + 8.0, rect.center().y),
+                    egui::vec2(15.0, 15.0),
                 );
-                theme::paint_icon(
-                    &painter,
-                    icon,
-                    model::icon_kind(hit.is_dir, &hit.name),
-                    p.muted,
-                );
-                let name_cell = cols[0].with_min_x(cols[0].left() + 24.0);
+                let kind = model::icon_kind(hit.is_dir, &hit.name);
+                let icon_color = theme::icon_color(kind, p, dark);
+                theme::paint_icon(&painter, icon, kind, icon_color);
+                let name_cell = cols[0].with_min_x(cols[0].left() + 25.0);
                 let mut name_job = if terms.is_empty() {
                     one_line(&hit.name, theme::BODY_SIZE, p.text, 0.0)
                 } else {
@@ -2181,7 +2667,7 @@ impl FlokiApp {
                 paint_text(
                     &painter,
                     cols[1],
-                    one_line(&hit.path, theme::BODY_SIZE, p.muted, cols[1].width()),
+                    one_line(&hit.path, theme::SMALL_SIZE + 0.5, p.muted, cols[1].width()),
                     false,
                 );
                 let size = if hit.is_dir {
@@ -2192,7 +2678,7 @@ impl FlokiApp {
                 paint_text(
                     &painter,
                     cols[2],
-                    one_line(&size, theme::SMALL_SIZE + 1.0, p.muted, cols[2].width()),
+                    one_line(&size, theme::SMALL_SIZE, p.muted, cols[2].width()),
                     true,
                 );
                 let when = date
@@ -2202,7 +2688,7 @@ impl FlokiApp {
                 paint_text(
                     &painter,
                     cols[3],
-                    one_line(&when, theme::SMALL_SIZE + 1.0, p.muted, cols[3].width()),
+                    one_line(&when, theme::SMALL_SIZE, p.muted, cols[3].width()),
                     false,
                 );
 
@@ -2265,14 +2751,158 @@ impl FlokiApp {
         }
     }
 
-    /// Thin status line: one message on the left (errors first, then the
-    /// indexing notice, then timing), index size on the right.
-    fn status_line(&mut self, ui: &mut egui::Ui, p: Palette) {
+    /// Optional inline preview side pane (`Alt+P`).
+    fn preview_pane(&mut self, ui: &mut egui::Ui, p: Palette) {
+        if !self.preview_open {
+            return;
+        }
+        let Some((_, hit, full_path)) = self.selected_hit() else {
+            return;
+        };
+        let needs_load = self
+            .preview_cache
+            .as_ref()
+            .is_none_or(|(cached_path, _)| cached_path != &full_path);
+        if needs_load {
+            let body = load_preview(&full_path, hit.is_dir);
+            self.preview_cache = Some((full_path.clone(), body));
+        }
+        let dark = ui.ctx().theme() == egui::Theme::Dark;
+        let ctx = ui.ctx().clone();
         let frame = egui::Frame::new()
-            .fill(p.base)
+            .fill(p.raised)
+            .inner_margin(egui::Margin::same(14));
+        Panel::right("preview")
+            .resizable(true)
+            .default_size(320.0)
+            .min_size(240.0)
+            .max_size(520.0)
+            .frame(frame)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    let kind = model::icon_kind(hit.is_dir, &hit.name);
+                    theme::paint_icon(ui.painter(), ir, kind, theme::icon_color(kind, p, dark));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&hit.name)
+                                .family(theme::semibold())
+                                .size(14.5),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("×").size(15.0).color(p.muted))
+                                    .frame_when_inactive(false),
+                            )
+                            .on_hover_text("Close preview (Alt+P)")
+                            .clicked()
+                        {
+                            self.preview_open = false;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(RichText::new(&full_path).size(theme::SMALL_SIZE - 0.5).color(p.muted))
+                        .wrap(),
+                );
+                ui.add_space(6.0);
+                let mut meta_parts: Vec<String> = Vec::new();
+                if hit.is_dir {
+                    meta_parts.push("Folder".to_owned());
+                } else if let Some(sz) = hit.size {
+                    meta_parts.push(model::format_size(sz));
+                }
+                if let Some(ms) = hit.modified_ms {
+                    meta_parts.push(format!("Modified {}", model::format_time_ms(Some(ms))));
+                }
+                if !meta_parts.is_empty() {
+                    ui.label(RichText::new(meta_parts.join("  ·  ")).size(theme::SMALL_SIZE).color(p.muted));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button("Open").clicked() {
+                        self.open_selected();
+                    }
+                    if ui.small_button("Reveal").clicked() {
+                        self.apply_menu_item(menu::Item::Reveal, &ctx);
+                    }
+                    if ui.small_button("Copy path").clicked() {
+                        ctx.copy_text(full_path.clone());
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+                egui::ScrollArea::both()
+                    .id_salt("preview-body")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some((_, body)) = &self.preview_cache {
+                            match body {
+                                PreviewBody::Text { content, truncated } => {
+                                    ui.label(
+                                        RichText::new(content)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(p.text),
+                                    );
+                                    if *truncated {
+                                        ui.add_space(6.0);
+                                        caption(ui, "Showing first 32 KB.");
+                                    }
+                                }
+                                PreviewBody::Directory { entries, total } => {
+                                    caption(ui, &format!("{total} items"));
+                                    ui.add_space(4.0);
+                                    for (name, is_dir) in entries {
+                                        let prefix = if *is_dir { "[dir] " } else { "" };
+                                        ui.label(
+                                            RichText::new(format!("{prefix}{name}"))
+                                                .size(theme::SMALL_SIZE + 0.5)
+                                                .color(if *is_dir { p.lantern } else { p.text }),
+                                        );
+                                    }
+                                    if *total > entries.len() {
+                                        ui.add_space(4.0);
+                                        caption(ui, &format!("… and {} more", total - entries.len()));
+                                    }
+                                }
+                                PreviewBody::Binary { hex_preview, byte_len } => {
+                                    caption(ui, &format!("Binary file ({})", model::format_size(*byte_len)));
+                                    ui.add_space(6.0);
+                                    if !hex_preview.is_empty() {
+                                        ui.label(
+                                            RichText::new(hex_preview)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                }
+                                PreviewBody::Unavailable(msg) => {
+                                    caption(ui, msg);
+                                }
+                            }
+                        }
+                    });
+            });
+    }
+
+    /// Upgraded status bar: selected item path + keyboard hints on the left;
+    /// live watch dot, query timing, and index stats on the right.
+    fn status_line(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let dark = ui.ctx().theme() == egui::Theme::Dark;
+        let frame = egui::Frame::new()
+            .fill(p.raised)
+            .stroke(egui::Stroke::new(1.0, p.rule))
             .inner_margin(egui::Margin::symmetric(PAD as i8, 5));
         Panel::bottom("status").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
+                let selected_path = self.selected_hit().map(|(_, _, path)| path);
                 let (text, color, hover) = if let Some(m) = self.version_mismatch() {
                     (m, p.error, None)
                 } else if let Some(e) = &self.search_error {
@@ -2288,21 +2918,22 @@ impl FlokiApp {
                              are missing from results; the results refresh when it finishes.",
                         ),
                     )
+                } else if let Some(path) = selected_path {
+                    (path, p.text.lerp_to_gamma(p.muted, 0.25), None)
                 } else if let Some(n) = self.truncation_note() {
                     (n, p.muted, None)
-                } else if !self.hits.is_empty() || self.total > 0 {
+                } else {
                     (
-                        format!("Found in {}", model::format_ms(self.elapsed_us)),
+                        "Enter Open  ·  Ctrl+Enter Reveal  ·  Ctrl+C Copy  ·  Alt+P Preview".to_owned(),
                         p.muted,
                         None,
                     )
-                } else {
-                    (String::new(), p.muted, None)
                 };
-                let right_w = 230.0;
+                let right_w = 320.0;
                 ui.allocate_ui(
-                    egui::vec2((ui.available_width() - right_w).max(80.0), 18.0),
+                    egui::vec2((ui.available_width() - right_w).max(100.0), 18.0),
                     |ui| {
+                        let hover_full = text.clone();
                         let label = ui.add(
                             egui::Label::new(
                                 RichText::new(text).size(theme::SMALL_SIZE).color(color),
@@ -2311,6 +2942,8 @@ impl FlokiApp {
                         );
                         if let Some(h) = hover {
                             label.on_hover_text(h);
+                        } else if !hover_full.is_empty() {
+                            label.on_hover_text(hover_full);
                         }
                     },
                 );
@@ -2318,13 +2951,84 @@ impl FlokiApp {
                     if let Some((files, mem)) = self.index_text() {
                         ui.label(RichText::new(mem).size(theme::SMALL_SIZE).color(p.muted))
                             .on_hover_text("Memory used by the indexer");
-                        ui.add_space(10.0);
+                        ui.label(RichText::new("·").size(theme::SMALL_SIZE).color(p.edge));
                         ui.label(RichText::new(files).size(theme::SMALL_SIZE).color(p.muted));
+                    }
+                    if self.has_active_search() && (self.total > 0 || !self.hits.is_empty()) {
+                        ui.label(RichText::new("·").size(theme::SMALL_SIZE).color(p.edge));
+                        ui.label(
+                            RichText::new(model::format_ms(self.elapsed_us))
+                                .size(theme::SMALL_SIZE)
+                                .color(p.muted),
+                        )
+                        .on_hover_text("Indexer search time");
+                    }
+                    if let Some(s) = &self.status {
+                        let live = s.volumes.iter().any(|v| v.enabled && v.live);
+                        let scanning = matches!(s.state, floki_proto::IndexState::Scanning { .. });
+                        let (dot_col, lbl) = if scanning {
+                            (p.lantern, "Scanning")
+                        } else if live {
+                            (theme::live_green(dark), "Live")
+                        } else {
+                            (p.muted, "Idle")
+                        };
+                        ui.label(RichText::new("·").size(theme::SMALL_SIZE).color(p.edge));
+                        ui.label(RichText::new(lbl).size(theme::SMALL_SIZE).color(dot_col));
+                        let (dr, _) = ui.allocate_exact_size(egui::vec2(7.0, 12.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 3.2, dot_col);
                     }
                 });
             });
         });
     }
+}
+
+/// Compact quick-filter toggle chip.
+fn filter_chip(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    p: Palette,
+    dark: bool,
+) -> egui::Response {
+    let fill = if active {
+        if dark {
+            p.lantern.gamma_multiply(0.18)
+        } else {
+            p.match_bg
+        }
+    } else {
+        p.raised
+    };
+    let stroke = if active {
+        egui::Stroke::new(1.0, p.lantern)
+    } else {
+        egui::Stroke::new(1.0, p.rule)
+    };
+    let text_color = if active {
+        if dark { p.lantern } else { p.text }
+    } else {
+        p.muted
+    };
+    let rt = if active {
+        RichText::new(label)
+            .size(theme::SMALL_SIZE)
+            .family(theme::semibold())
+            .color(text_color)
+    } else {
+        RichText::new(label)
+            .size(theme::SMALL_SIZE)
+            .color(text_color)
+    };
+    ui.add(
+        egui::Button::new(rt)
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(egui::CornerRadius::same(12))
+            .min_size(egui::vec2(0.0, 22.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Settings section title with breathing room above it.
@@ -2366,7 +3070,7 @@ fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool, p: Palette) -> bool 
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
     let painter = ui.painter_at(rect);
-    paint_band(&painter, rect, p, selected, resp.hovered());
+    paint_band(&painter, rect, p, selected, resp.hovered(), false);
     let color = if selected { p.text } else { p.muted };
     paint_text(
         &painter,
@@ -2636,6 +3340,7 @@ impl eframe::App for FlokiApp {
         // keys during `ui.add`, so a later `consume_key` only fires when the
         // box did not use the key itself).
         let search_id = self.query_line(ui, p);
+        self.filter_strip(ui, p);
         // ---- keyboard shortcuts that don't need the search box focused ----
         let mut reveal = false;
         let mut copy = false;
@@ -2667,6 +3372,8 @@ impl eframe::App for FlokiApp {
                 focus_box = true;
             } else if i.consume_key(Modifiers::SHIFT, Key::F10) {
                 menu_key = true;
+            } else if i.consume_key(Modifiers::ALT, Key::P) {
+                self.preview_open = !self.preview_open;
             } else if i.consume_key(Modifiers::CTRL, Key::Comma) {
                 settings = true;
             }
@@ -2712,9 +3419,10 @@ impl eframe::App for FlokiApp {
         if esc {
             if self.delete_confirm.is_some() {
                 self.delete_confirm = None;
-            } else if !self.query.is_empty() {
-                // First Esc clears the query; the second hides to tray.
+            } else if !self.query.is_empty() || self.quick_filter != QuickFilter::All {
+                // First Esc clears the query and quick filter; the second hides to tray.
                 self.query.clear();
+                self.quick_filter = QuickFilter::All;
                 self.request_search();
             } else {
                 hide = true;
@@ -2743,6 +3451,9 @@ impl eframe::App for FlokiApp {
         }
 
         self.status_line(ui, p);
+        if self.has_active_search() && !self.hits.is_empty() {
+            self.preview_pane(ui, p);
+        }
 
         CentralPanel::default()
             .frame(egui::Frame::new().fill(p.base))
@@ -2750,7 +3461,7 @@ impl eframe::App for FlokiApp {
                 // Rows click-select anywhere: selectable labels would eat
                 // clicks and show an I-beam cursor.
                 ui.style_mut().interaction.selectable_labels = false;
-                if self.query.trim().is_empty() {
+                if !self.has_active_search() {
                     self.start_screen(ui, p);
                     return;
                 }
@@ -2925,7 +3636,7 @@ mod tests {
     fn column_rects_stay_inside_the_row_without_overlap() {
         for width in [480.0, 960.0, 2400.0] {
             let row = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, ROW_HEIGHT));
-            let cols = column_rects(row);
+            let cols = column_rects(row, 0.42, 82.0, 132.0);
             for pair in cols.windows(2) {
                 assert!(pair[0].right() <= pair[1].left(), "{width}: {cols:?}");
             }
@@ -2950,6 +3661,24 @@ mod tests {
         assert_eq!(app.sort, Sort::NameAsc);
         assert_eq!(app.hits.len(), 2);
         assert!(app.pending_search.is_none());
+    }
+
+    #[test]
+    fn compose_query_combines_quick_filters_and_modifiers() {
+        assert_eq!(compose_query("", QuickFilter::All, false, false), "");
+        assert_eq!(compose_query("", QuickFilter::Folders, false, false), "folder:");
+        assert_eq!(
+            compose_query("cargo", QuickFilter::Files, false, false),
+            "file: cargo"
+        );
+        assert_eq!(
+            compose_query("Main !Test", QuickFilter::All, true, false),
+            "case:Main !case:Test"
+        );
+        assert_eq!(
+            compose_query("^file_\\d+", QuickFilter::Code, true, true),
+            format!("{} case:regex:^file_\\d+", QuickFilter::Code.query_prefix())
+        );
     }
 
     #[test]
