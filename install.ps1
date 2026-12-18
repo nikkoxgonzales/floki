@@ -283,14 +283,18 @@ try {
     $baseUrl = "https://github.com/$Repo/releases/download/$tag"
     $zip = Join-Path $tmpDir $assetName
     Write-Info "Downloading $assetName..."
-    Invoke-WebRequest -Uri "$baseUrl/$assetName" -OutFile $zip -UseBasicParsing -WhatIf:$false
+    Invoke-WebRequest -Uri "$baseUrl/$assetName" -OutFile $zip -UseBasicParsing
     $sums = Join-Path $tmpDir 'SHA256SUMS.txt'
-    Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sums -UseBasicParsing -WhatIf:$false
+    Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sums -UseBasicParsing
   }
   if ($sums) {
     $expected = Get-ExpectedHash $sums $assetName
     if (-not $expected) { throw "SHA256SUMS.txt has no entry for $assetName." }
-    $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToUpperInvariant()
+    # .NET, not Get-FileHash: in Windows PowerShell 5.1 that is a script
+    # function that obeys -WhatIf and then returns nothing.
+    $stream = [IO.File]::OpenRead((Resolve-Path -LiteralPath $zip).ProviderPath)
+    try { $actual = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)) -replace '-', '' }
+    finally { $stream.Dispose() }
     if ($actual -ne $expected) { throw "SHA-256 mismatch for $assetName (expected $expected, got $actual)." }
     Write-Info 'SHA-256 verified.'
   } else {
