@@ -1,7 +1,8 @@
+# Push a tag that matches Cargo.toml's version (git tag v0.2.0 && git push --tags)
+# to build the Windows binaries from that commit and publish them, with
+# checksums and build provenance attestations, as the latest GitHub release.
 name: release
 
-# Push a tag like v0.1.0 to build the Windows binaries from that commit and
-# attach them, with checksums and a build attestation, to a draft release.
 on:
   push:
     tags: ["v*"]
@@ -15,30 +16,86 @@ jobs:
   windows-x64:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
+      - name: Rust toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Check the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME.TrimStart('v')
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { throw 'no version line in Cargo.toml' }
+          $cargo = $line.Matches[0].Groups[1].Value
+          if ($cargo -ne $tag) { throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $cargo" }
+
+      # No test step: the ci workflow tests every push to main, and a slow
+      # runner must not block a tagged release.
       - name: Build
         run: cargo build --release --locked -p floki-service -p floki-cli -p floki-ui
 
       - name: Package
         shell: bash
         run: |
+          ver="${GITHUB_REF_NAME#v}"
           name="floki-${GITHUB_REF_NAME}-windows-x64"
           mkdir -p "dist/$name"
           cp target/release/flokid.exe target/release/floki.exe target/release/flk.exe \
             README.md LICENSE "dist/$name/"
-          (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null && sha256sum "$name.zip" > SHA256SUMS.txt)
+          # The setup EXE is the window binary itself: floki.exe installs and
+          # updates Floki natively, so there is no wrapper and no overlay.
+          cp target/release/floki.exe "dist/Floki-${ver}-setup.exe"
+          (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null && rm -rf "$name" \
+            && sha256sum --text "$name.zip" "Floki-${ver}-setup.exe" > SHA256SUMS.txt)
+          ls -l dist
           cat dist/SHA256SUMS.txt
 
-      - uses: actions/attest-build-provenance@v2
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/*.zip
+          subject-path: |
+            dist/*.zip
+            dist/*-setup.exe
+            dist/SHA256SUMS.txt
 
-      - name: Draft release
-        shell: bash
+      - name: Publish the release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt \
-            --draft --prerelease --title "Floki $GITHUB_REF_NAME" \
-            --notes "Release notes to follow."
+          $tag = $env:GITHUB_REF_NAME
+          $v = $tag.TrimStart('v')
+          $notes = "$env:RUNNER_TEMP/notes.md"
+          # This version's CHANGELOG.md section ("## v<ver> ..." up to the next
+          # "## " heading) goes on top of the release page.
+          $log = Get-Content CHANGELOG.md -Encoding utf8
+          $at = [Array]::FindIndex($log, [Predicate[string]] { param($l) $l -match "^##\s+v?$([regex]::Escape($v))(\s|$)" })
+          $what = @()
+          if ($at -ge 0) {
+            for ($i = $at + 1; $i -lt $log.Count -and $log[$i] -notmatch '^## '; $i++) { $what += $log[$i] }
+          }
+          $useChangelog = ($what -join '').Trim() -ne ''
+          if ($useChangelog) {
+            "## What's new`n" + (($what -join "`n").Trim()) + "`n" | Set-Content $notes -Encoding utf8
+          } else {
+            Write-Warning "CHANGELOG.md has no section for $v; using generated notes"
+            '' | Set-Content $notes -Encoding utf8
+          }
+          @"
+
+          ## Install
+
+          **PowerShell:** ``irm https://raw.githubusercontent.com/nikkoxgonzales/floki/main/install.ps1 | iex``
+
+          **Setup:** ``Floki-$v-setup.exe``. Installs for your user account without admin rights, adds a Start menu entry and an uninstall entry, and updates itself from inside the app.
+
+          **Portable:** ``floki-$tag-windows-x64.zip``. Unzip anywhere and keep ``floki.exe``, ``flokid.exe`` and ``flk.exe`` together.
+
+          The files are not code-signed, so Windows SmartScreen may warn on first run: *More info > Run anyway*. ``SHA256SUMS.txt`` has the checksums. Build provenance is attested: verify with ``gh attestation verify <file> -R nikkoxgonzales/floki``.
+          "@ | Add-Content $notes -Encoding utf8
+          $assets = (Get-ChildItem dist -File).FullName
+          if ($assets.Count -ne 3) { throw "expected 3 release files in dist, found $($assets.Count)" }
+          $ghArgs = @('release', 'create', $tag) + $assets + @('--title', "Floki $v", '--notes-file', $notes, '--latest')
+          if (-not $useChangelog) { $ghArgs += '--generate-notes' }
+          gh @ghArgs

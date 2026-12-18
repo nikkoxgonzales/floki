@@ -30,6 +30,7 @@ floki-proto.workspace = true
 floki-ntfs.workspace = true
 floki-mcp.workspace = true
 serde_json.workspace = true
+miniz_oxide.workspace = true
 
 [build-dependencies]
 embed-resource.workspace = true

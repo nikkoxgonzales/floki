@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "floki-bench"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "floki-cli"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "clap",
  "dirs",
@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "floki-core"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "memchr",
  "memmap2",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "floki-mcp"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "floki-proto",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "floki-ntfs"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.20",
  "tracing",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "floki-proto"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "interprocess",
  "serde",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "floki-service"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "floki-ui"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -1448,6 +1448,7 @@ dependencies = [
  "floki-proto",
  "global-hotkey",
  "interprocess",
+ "miniz_oxide 0.8.9",
  "serde_json",
  "tracing",
  "tracing-subscriber",

@@ -6,7 +6,8 @@
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/rust-1.95%2B-orange?style=flat-square&logo=rust" alt="Rust 1.95+" />
     <img src="https://img.shields.io/badge/memory-64%20B%2Fentry-2E8555?style=flat-square" alt="64 B per entry" />
-    <a href="https://github.com/nikkoxgonzales/floki/releases"><img src="https://img.shields.io/github/v/release/nikkoxgonzales/floki?style=flat-square" alt="Latest Release" /></a>
+    <a href="https://github.com/nikkoxgonzales/floki/releases/latest"><img src="https://img.shields.io/github/v/release/nikkoxgonzales/floki?style=flat-square" alt="Latest Release" /></a>
+    <a href="https://github.com/nikkoxgonzales/floki/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nikkoxgonzales/floki/ci.yml?branch=main&style=flat-square&label=ci" alt="CI" /></a>
   </p>
 </div>
 
@@ -69,15 +70,81 @@ Measured on a 16-core Windows 11 desktop across five drives (four NTFS, one ReFS
 - **Privileges:** Administrator rights for `flokid.exe` (required by Windows to read the NTFS MFT and USN journal). `floki.exe` and `flk.exe` run as a standard user and talk to `flokid` over a named pipe.
 - **Building from source:** Stable Rust 1.95+ with the MSVC toolchain.
 
-## Download &amp; Install
+## Install
 
-Grab `floki-<version>-windows-x64.zip` from [Releases](https://github.com/nikkoxgonzales/floki/releases), unzip it to a permanent folder (for example `%LOCALAPPDATA%\Programs\Floki`), and run `floki.exe`.
+Floki runs on **Windows 10 / 11 (x64)**. Every option below installs for your user account without admin rights, and an install updates an existing one in place.
 
-> **Note:** Release binaries are built by GitHub Actions and are not code-signed yet, so Windows SmartScreen may prompt on first run (*More info* → *Run anyway*). You can verify any release archive against `SHA256SUMS.txt` or GitHub provenance:
->
-> ```sh
-> gh attestation verify floki-v0.1.5-windows-x64.zip --repo nikkoxgonzales/floki
-> ```
+### Quick install
+
+Downloads the latest release, checks its SHA-256 against `SHA256SUMS.txt`, installs `floki.exe`, `flokid.exe`, and `flk.exe` into `%LOCALAPPDATA%\Floki`, adds a Start menu entry, puts `flk` on your user `PATH`, registers an entry in *Settings → Apps*, and starts Floki. If the installed version is already current, it does nothing.
+
+**PowerShell (`pwsh` or Windows PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/nikkoxgonzales/floki/main/install.ps1 | iex
+```
+
+**Command Prompt (`cmd`):**
+
+```cmd
+curl -fsSL https://raw.githubusercontent.com/nikkoxgonzales/floki/main/install.cmd -o "%TEMP%\floki-install.cmd" && "%TEMP%\floki-install.cmd" && del "%TEMP%\floki-install.cmd"
+```
+
+<details>
+  <summary>Installer options</summary>
+
+Run a downloaded `install.ps1` (or `install.cmd`) with options, or set the matching environment variable before the `irm | iex` one-liner:
+
+| Option | Environment variable | Effect |
+|---|---|---|
+| `-Version 0.2.0` | `FLOKI_VERSION` | Install a specific release instead of the latest |
+| `-Dir D:\Tools\Floki` | `FLOKI_INSTALL_DIR` | Install somewhere other than `%LOCALAPPDATA%\Floki` |
+| `-Force` | `FLOKI_FORCE=1` | Reinstall even when already up to date |
+| `-NoPath` | `FLOKI_NO_PATH=1` | Leave your `PATH` alone |
+| `-NoLaunch` | `FLOKI_NO_LAUNCH=1` | Do not start Floki afterwards |
+| `-Portable` | `FLOKI_PORTABLE=1` | Copy the files only: no Start menu, `PATH`, or Apps entry |
+| `-ZipPath <zip>` | | Install from a local `floki-<tag>-windows-x64.zip` (checked against a `SHA256SUMS.txt` beside it) |
+| `-Uninstall` | `FLOKI_UNINSTALL=1` | Remove Floki (see [Uninstall](#uninstall)) |
+| `-WhatIf` | | Download and verify, then print every change without making it |
+
+</details>
+
+### Setup EXE
+
+Download `Floki-<version>-setup.exe` from [Releases](https://github.com/nikkoxgonzales/floki/releases/latest) and run it. The setup file is `floki.exe` itself, with a native Rust setup wizard built in: no Inno Setup, no installer wrapper, and nothing appended to the binary.
+
+### Portable ZIP
+
+Download `floki-v<version>-windows-x64.zip` from [Releases](https://github.com/nikkoxgonzales/floki/releases/latest), unzip it to a permanent folder, and run `floki.exe`. Keep `floki.exe`, `flokid.exe`, and `flk.exe` together (`floki.exe` finds `flokid.exe` beside itself).
+
+### Updates
+
+Floki checks GitHub for a newer release in the background. When one is available, a small dot appears in the window; open it to download and install the update in place. Running the quick-install one-liner again also updates an existing install.
+
+If you registered the indexer to start at sign-in (`flokid install`), that copy lives in `C:\Program Files\Floki` and needs admin rights to replace: after an update, run `flokid install` once more from an elevated shell. The quick installer reminds you when that copy is older.
+
+### Uninstall
+
+Remove Floki from *Settings → Apps → Installed apps*, or run:
+
+```powershell
+& ([ScriptBlock]::Create((irm https://raw.githubusercontent.com/nikkoxgonzales/floki/main/install.ps1))) -Uninstall
+```
+
+This removes the program files, the Start menu entry, the `PATH` entry, and the Apps entry. Your index and settings (`index.bin`, `mcp.json`) stay in `%LOCALAPPDATA%\Floki` until you delete that folder. If you ran `flokid install`, run `flokid uninstall` from an elevated shell first.
+
+### Verify a download
+
+Release binaries are built by GitHub Actions from the tagged commit and are not code-signed yet, so Windows SmartScreen may prompt on first run (*More info* → *Run anyway*). Every release ships `SHA256SUMS.txt` covering the ZIP and the setup EXE, and each file carries a [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations):
+
+```powershell
+# Compare with the line for this file in SHA256SUMS.txt
+Get-FileHash .\Floki-0.2.0-setup.exe -Algorithm SHA256
+
+# Prove the file was built by this repository's release workflow
+gh attestation verify Floki-0.2.0-setup.exe --repo nikkoxgonzales/floki
+gh attestation verify floki-v0.2.0-windows-x64.zip --repo nikkoxgonzales/floki
+```
 
 ## Build from source
 
@@ -194,6 +261,10 @@ crates/
 2. **Follow:** One thread per volume tails the USN journal every 750 ms (journals grown to 256 MB) and applies creates, deletes, and renames under a short write lock.
 3. **Store:** Each entry is 24 bytes (file ref, parent ref, name offset/len, flags) plus UTF-8 name bytes in a packed arena—no duplicated full paths.
 4. **Search:** Parallel single-pass Top-K arena scanning on at most half the CPU cores with packed extension sets, block-level presence bitmaps, cached `path:` bitsets, and incremental narrowing as you type.
+
+## Changelog
+
+Release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

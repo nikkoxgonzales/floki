@@ -29,7 +29,7 @@ use crate::client::{
 use crate::meta::{MetaRequest, MetaWorker};
 use crate::model::{self, RECONNECT_POLL, STATUS_POLL};
 use crate::theme::{self, Palette};
-use crate::{actions, menu, startup, tray};
+use crate::{actions, menu, startup, tray, update};
 use floki_mcp::{McpConfig, McpServer, PipeBackend};
 
 /// Result row height.
@@ -679,6 +679,10 @@ pub struct FlokiApp {
     /// Async preview loader so arrow-keying never blocks the UI thread on disk I/O.
     preview_worker: PreviewWorker,
     preview_seq: u64,
+    /// Update check, dot and prompt ([`crate::update`]).
+    update: UpdateUi,
+    /// Repaints the window from a background thread.
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl FlokiApp {
@@ -697,7 +701,7 @@ impl FlokiApp {
         let _ = worker.tx.send(ToWorker::Status { seq: 0 });
         let (bg_tx, bg_rx) = mpsc::channel();
         let meta = MetaWorker::spawn_with_wake(Arc::clone(&wake));
-        let preview_worker = PreviewWorker::spawn(wake);
+        let preview_worker = PreviewWorker::spawn(Arc::clone(&wake));
         Self {
             worker,
             meta,
@@ -788,6 +792,8 @@ impl FlokiApp {
             preview_cache: None,
             preview_worker,
             preview_seq: 0,
+            update: UpdateUi::new(),
+            wake,
         }
     }
 
@@ -1101,6 +1107,16 @@ impl FlokiApp {
     fn main_menu(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(230.0);
         let ctx = ui.ctx().clone();
+        // The menu shows the update: the dot did its job.
+        self.update.dot = false;
+        if let Some(r) = &self.update.available {
+            let text = RichText::new(format!("Update to Floki {}…", r.version)).color(theme::palette(&ctx).lantern);
+            if ui.button(text).clicked() {
+                self.update.dialog = Some(UpdateDialog::Available);
+                ui.close();
+            }
+            ui.separator();
+        }
         let has_selection = self.selected_hit().is_some();
         for item in [menu::Item::Open, menu::Item::Reveal, menu::Item::CopyPath] {
             let (label, shortcut) = item.label();
@@ -1183,6 +1199,11 @@ impl FlokiApp {
             self.help_open = true;
             ui.close();
         }
+        let check_text = if self.update.checking { "Checking for updates…" } else { "Check for updates" };
+        if ui.add_enabled(!self.update.checking, egui::Button::new(check_text)).clicked() {
+            self.check_updates(true);
+            ui.close();
+        }
         if ui.button("About Floki").clicked() {
             self.about_open = true;
             ui.close();
@@ -1254,6 +1275,186 @@ impl FlokiApp {
     /// `--about`: open the About window at launch.
     pub fn open_about(&mut self) {
         self.about_open = true;
+    }
+
+    /// `--check-updates`: a check that ends in the update prompt.
+    pub fn check_updates_now(&mut self) {
+        self.update.auto_at = None;
+        self.check_updates(true);
+    }
+
+    /// Asks GitHub (or the cache inside the cooldown) on a background
+    /// thread. `manual`: the result opens the prompt.
+    fn check_updates(&mut self, manual: bool) {
+        self.update.want_dialog |= manual;
+        if self.update.checking {
+            return;
+        }
+        self.update.checking = true;
+        let (tx, wake) = (self.bg_tx.clone(), Arc::clone(&self.wake));
+        std::thread::spawn(move || {
+            let outcome = update::check(manual);
+            let _ = tx.send(BgDone::UpdateChecked(outcome));
+            wake();
+        });
+    }
+
+    /// A check answered. An automatic check only lights the dot; a check
+    /// the user asked for opens the prompt.
+    fn update_checked(&mut self, outcome: update::Outcome) {
+        let u = &mut self.update;
+        u.checking = false;
+        let manual = std::mem::take(&mut u.want_dialog);
+        match outcome {
+            update::Outcome::Available(r) => {
+                u.last = Some(format!("Floki {} is available.", r.version));
+                u.available = Some(r);
+                u.dot = !manual;
+                u.dialog = manual.then_some(UpdateDialog::Available);
+            }
+            update::Outcome::UpToDate => {
+                u.last = Some(format!("Floki {} is the latest version.", env!("CARGO_PKG_VERSION")));
+                u.available = None;
+                u.dot = false;
+                u.dialog = manual.then_some(UpdateDialog::UpToDate);
+            }
+            update::Outcome::Failed(e) => {
+                tracing::info!("update check: {e}");
+                u.last = Some(format!("The last check failed: {e}"));
+                u.dialog = manual.then_some(UpdateDialog::CheckFailed(e));
+            }
+        }
+    }
+
+    /// "Update now": download, check and stage on a background thread; the
+    /// window closes once the updater runs.
+    fn start_update(&mut self) {
+        let Some(release) = self.update.available.clone() else { return };
+        self.update.dialog = Some(UpdateDialog::Installing);
+        let (tx, wake) = (self.bg_tx.clone(), Arc::clone(&self.wake));
+        std::thread::spawn(move || {
+            let result = update::start_update(&release);
+            let _ = tx.send(BgDone::UpdateStarted(result));
+            wake();
+        });
+    }
+
+    /// The update prompt: current against latest, Update now, the release
+    /// page; also the answer of a manual check.
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.update.dialog.clone() else { return };
+        let p = theme::palette(ctx);
+        let current = env!("CARGO_PKG_VERSION");
+        let latest = self.update.available.as_ref().map(|r| r.version.clone()).unwrap_or_default();
+        let url = self.update.available.as_ref().map_or_else(crate::release::releases_page, |r| r.url.clone());
+        let (mut close, mut start) = (false, false);
+        let resp = egui::Modal::new(egui::Id::new("update-prompt")).show(ctx, |ui| {
+            ui.set_width(430.0);
+            let title = match &dialog {
+                UpdateDialog::Available => "Update available",
+                UpdateDialog::UpToDate => "Floki is up to date",
+                UpdateDialog::CheckFailed(_) => "Could not check for updates",
+                UpdateDialog::Installing => "Updating Floki",
+                UpdateDialog::InstallFailed(_) => "The update did not finish",
+            };
+            ui.label(RichText::new(title).family(theme::semibold()).size(16.0));
+            ui.add_space(6.0);
+            match &dialog {
+                UpdateDialog::Available => {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new(format!("Floki {latest}")).color(p.lantern));
+                        ui.label(format!("is available. You have {current}."));
+                    });
+                    ui.add_space(4.0);
+                    caption(
+                        ui,
+                        "Update now downloads it from GitHub, checks its SHA-256, replaces \
+                         floki.exe, flokid.exe and flk.exe, and starts Floki again. Search \
+                         stops for a moment.",
+                    );
+                }
+                UpdateDialog::UpToDate => {
+                    ui.label(format!("You have the latest version, Floki {current}."));
+                }
+                UpdateDialog::CheckFailed(e) | UpdateDialog::InstallFailed(e) => {
+                    ui.label(RichText::new(e).color(p.error));
+                }
+                UpdateDialog::Installing => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label(format!("Downloading and checking Floki {latest}…"));
+                    });
+                }
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| match &dialog {
+                UpdateDialog::Available => {
+                    if ui.add(egui::Button::new(RichText::new("Update now").color(p.base)).fill(p.lantern)).clicked() {
+                        start = true;
+                    }
+                    if ui.button("Release notes").clicked() {
+                        let _ = actions::open_file(&url);
+                    }
+                    if ui.button("Later").clicked() {
+                        close = true;
+                    }
+                }
+                UpdateDialog::InstallFailed(_) => {
+                    if ui.button("Open the releases page").clicked() {
+                        let _ = actions::open_file(&url);
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                }
+                UpdateDialog::Installing => {}
+                UpdateDialog::UpToDate | UpdateDialog::CheckFailed(_) => {
+                    if ui.button("OK").clicked() {
+                        close = true;
+                    }
+                }
+            });
+        });
+        if resp.should_close() && dialog != UpdateDialog::Installing {
+            close = true;
+        }
+        if start {
+            self.start_update();
+        } else if close {
+            self.update.dialog = None;
+        }
+    }
+
+    /// Settings → General: the version, the update state, Check for updates.
+    fn updates_section(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.ctx());
+        section(ui, "Updates");
+        ui.label(format!("Floki {}", env!("CARGO_PKG_VERSION")));
+        if let Some(r) = &self.update.available {
+            ui.label(RichText::new(format!("Floki {} is available.", r.version)).color(p.lantern));
+        } else if let Some(t) = &self.update.last {
+            caption(ui, t);
+        }
+        ui.horizontal(|ui| {
+            if self.update.available.is_some()
+                && ui.add(egui::Button::new(RichText::new("Update now…").color(p.base)).fill(p.lantern)).clicked()
+            {
+                self.update.dot = false;
+                self.update.dialog = Some(UpdateDialog::Available);
+            }
+            if ui.add_enabled(!self.update.checking, egui::Button::new("Check for updates")).clicked() {
+                self.check_updates(true);
+            }
+            if self.update.checking {
+                ui.add(egui::Spinner::new());
+            }
+        });
+        caption(
+            ui,
+            "Floki looks for a new version on GitHub once in 12 hours. Nothing changes \
+             until you choose Update now.",
+        );
     }
 
     /// Help windows: search syntax + shortcuts, and About.
@@ -1436,6 +1637,7 @@ impl FlokiApp {
         if ui.link("All shortcuts and search syntax").clicked() {
             self.help_open = true;
         }
+        self.updates_section(ui);
     }
 
     /// Drives tab: indexed drives as a table (state, live updates, search
@@ -2369,7 +2571,11 @@ impl FlokiApp {
                     ui.painter().rect_filled(menu_rect, egui::CornerRadius::same(4), if menu_resp.hovered() { p.band } else { p.raised });
                     ui.painter().rect_stroke(menu_rect, egui::CornerRadius::same(4), egui::Stroke::new(1.0, p.edge), egui::StrokeKind::Inside);
                     theme::paint_sliders_icon(ui.painter(), menu_rect, if menu_resp.hovered() { p.text } else { p.muted });
-                    let menu_resp = menu_resp.on_hover_text("Options, Theme & Settings").on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if self.update.dot {
+                        paint_update_dot(ui.painter(), menu_rect, p.lantern, if menu_resp.hovered() { p.band } else { p.raised });
+                    }
+                    let menu_tip = if self.update.dot { "Options, Theme & Settings (an update is available)" } else { "Options, Theme & Settings" };
+                    let menu_resp = menu_resp.on_hover_text(menu_tip).on_hover_cursor(egui::CursorIcon::PointingHand);
                     egui::Popup::menu(&menu_resp).show(|ui| self.main_menu(ui));
 
                     let (prev_rect, prev_resp) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
@@ -3192,6 +3398,58 @@ enum BgDone {
         path: String,
         result: std::io::Result<()>,
     },
+    UpdateChecked(update::Outcome),
+    /// Ok: the updater runs and waits for this window to close.
+    UpdateStarted(Result<(), String>),
+}
+
+/// Update state of the window.
+struct UpdateUi {
+    /// The newer release the last check found.
+    available: Option<update::Release>,
+    /// The accent dot on the menu button: a newer release that the menu
+    /// has not shown yet.
+    dot: bool,
+    checking: bool,
+    /// A check the user asked for runs: its answer opens the prompt.
+    want_dialog: bool,
+    /// The automatic check of this start runs at this time (the cooldown
+    /// across starts is in [`update::check`]).
+    auto_at: Option<Instant>,
+    /// The answer of the last check, for Settings.
+    last: Option<String>,
+    dialog: Option<UpdateDialog>,
+}
+
+impl UpdateUi {
+    fn new() -> Self {
+        let delay = if update::forced_version().is_some() { Duration::ZERO } else { update::AUTO_DELAY };
+        Self {
+            available: None,
+            dot: false,
+            checking: false,
+            want_dialog: false,
+            auto_at: Some(Instant::now() + delay),
+            last: None,
+            dialog: None,
+        }
+    }
+}
+
+/// What the update prompt shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateDialog {
+    Available,
+    UpToDate,
+    CheckFailed(String),
+    Installing,
+    InstallFailed(String),
+}
+
+/// The update dot: a small Lantern circle at the top-right corner of a
+/// button, ringed in the button's fill so it stays crisp on any background.
+fn paint_update_dot(painter: &egui::Painter, rect: egui::Rect, accent: egui::Color32, ring: egui::Color32) {
+    painter.circle(egui::pos2(rect.right() - 5.0, rect.top() + 5.0), 3.5, accent, egui::Stroke::new(1.5, ring));
 }
 
 impl eframe::App for FlokiApp {
@@ -3240,6 +3498,9 @@ impl eframe::App for FlokiApp {
                     Ok(()) => self.drop_row(idx, &path),
                     Err(e) => self.action_error = Some(format!("Delete failed: {e}")),
                 },
+                BgDone::UpdateChecked(outcome) => self.update_checked(outcome),
+                BgDone::UpdateStarted(Ok(())) => self.request_quit(ctx),
+                BgDone::UpdateStarted(Err(e)) => self.update.dialog = Some(UpdateDialog::InstallFailed(e)),
             }
         }
         self.drain_external(ctx);
@@ -3288,6 +3549,10 @@ impl eframe::App for FlokiApp {
         if self.autostart_recheck_at.is_some_and(|t| now >= t) {
             self.autostart_recheck_at = None;
             self.refresh_autostart();
+        }
+        if self.update.auto_at.is_some_and(|t| now >= t) {
+            self.update.auto_at = None;
+            self.check_updates(false);
         }
         if self.last_edit.is_some_and(|t| model::debounce_due(t, now)) {
             self.request_search();
@@ -3358,6 +3623,7 @@ impl eframe::App for FlokiApp {
             self.settings_window(&ctx);
         }
         self.help_windows(&ctx);
+        self.update_dialog(&ctx);
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
             self.help_open = !self.help_open;
         }
@@ -3373,6 +3639,9 @@ impl eframe::App for FlokiApp {
                 .show(ui, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let dots = menu_dots(ui, p);
+                        if self.update.dot {
+                            paint_update_dot(ui.painter(), dots.rect, p.lantern, if dots.hovered() { p.band } else { p.base });
+                        }
                         egui::Popup::menu(&dots).show(|ui| self.main_menu(ui));
                     });
                 });
@@ -3754,5 +4023,42 @@ mod tests {
         // A scan-only volume has no tail, but it is not "offline".
         assert_eq!(volume_state(&v(false, true, false)), "scan only");
         assert_eq!(volume_state(&v(true, false, true)), "hidden from search");
+    }
+
+    #[test]
+    fn an_automatic_check_lights_only_the_dot() {
+        let mut app = test_app();
+        let r = update::Release { version: "9.9.9".into(), url: crate::release::releases_page() };
+        app.update.checking = true;
+        app.update_checked(update::Outcome::Available(r.clone()));
+        assert!(app.update.dot);
+        assert_eq!(app.update.dialog, None);
+        assert_eq!(app.update.available, Some(r));
+        assert!(!app.update.checking);
+    }
+
+    #[test]
+    fn a_manual_check_opens_the_prompt_instead_of_the_dot() {
+        let mut app = test_app();
+        app.update.want_dialog = true;
+        let r = update::Release { version: "9.9.9".into(), url: crate::release::releases_page() };
+        app.update_checked(update::Outcome::Available(r));
+        assert!(!app.update.dot);
+        assert_eq!(app.update.dialog, Some(UpdateDialog::Available));
+        app.update.want_dialog = true;
+        app.update_checked(update::Outcome::UpToDate);
+        assert_eq!(app.update.dialog, Some(UpdateDialog::UpToDate));
+        assert_eq!(app.update.available, None);
+    }
+
+    #[test]
+    fn a_failed_automatic_check_stays_quiet_and_keeps_the_release() {
+        let mut app = test_app();
+        let r = update::Release { version: "9.9.9".into(), url: crate::release::releases_page() };
+        app.update_checked(update::Outcome::Available(r));
+        app.update_checked(update::Outcome::Failed("offline".into()));
+        assert_eq!(app.update.dialog, None);
+        assert!(app.update.available.is_some());
+        assert!(app.update.last.as_deref().is_some_and(|t| t.contains("offline")));
     }
 }

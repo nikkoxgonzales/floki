@@ -12,9 +12,15 @@ mod icon_art;
 mod menu;
 mod meta;
 mod model;
+mod release;
+#[cfg(windows)]
+mod setup;
+#[cfg(windows)]
+mod setup_ui;
 mod startup;
 mod theme;
 mod tray;
+mod update;
 
 use eframe::egui::ViewportBuilder;
 use global_hotkey::{
@@ -36,6 +42,15 @@ fn main() -> anyhow::Result<()> {
     // with SEE_MASK_INVOKEIDLIST).
     actions::ensure_com_initialized();
 
+    // `Floki-<ver>-setup.exe`, /Install, /Uninstall: Setup, not the window.
+    #[cfg(windows)]
+    {
+        if let Some(code) = setup::dispatch() {
+            std::process::exit(code);
+        }
+        setup::refresh_installed_version();
+    }
+
     // `--minimized` (startup launch): start hidden, live in the tray.
     let minimized = std::env::args().any(|a| a == "--minimized");
     // `--settings[=drives]` opens Settings; `--search=<text>` pre-fills the query.
@@ -49,6 +64,9 @@ fn main() -> anyhow::Result<()> {
     // `--about` opens the About window (also how it gets screenshot-checked).
     let about = std::env::args().any(|a| a == "--about");
     let preview = std::env::args().any(|a| a == "--preview");
+    // `--check-updates` checks at launch and opens the update prompt
+    // (with `FLOKI_FORCE_UPDATE_VERSION`, for screenshots with no network).
+    let check_updates = std::env::args().any(|a| a == "--check-updates");
     // `--theme=dark|light|system` overrides the stored theme for this run.
     let theme_arg =
         std::env::args().find_map(|a| a.strip_prefix("--theme=").map(theme::ThemeMode::from_str));
@@ -132,6 +150,9 @@ fn main() -> anyhow::Result<()> {
             }
             if about {
                 app.open_about();
+            }
+            if check_updates {
+                app.check_updates_now();
             }
             Ok(Box::new(app))
         }),
